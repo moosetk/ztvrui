@@ -10,7 +10,7 @@
 # Only changes under backend/ and frontend/ are exported; fork-only files
 # (scripts/, patches/, .github/, README_MACOS.md, ...) never end up in patches.
 #
-# The fork commits are replayed (cherry-picked) onto the base in a temporary
+# The fork commits (their backend/frontend part only) are replayed onto the base in a temporary
 # worktree, so the patches always apply cleanly to that exact upstream commit,
 # even after upstream has been merged into the fork. Any remaining difference
 # (e.g. a conflict resolved inside a merge commit) is captured as a final
@@ -79,11 +79,14 @@ trap cleanup EXIT
 
 git worktree add --quiet --detach "$STACK" "$BASE"
 for c in "${COMMITS[@]}"; do
-  if ! git -C "$STACK" cherry-pick --allow-empty --keep-redundant-commits "$c" >/dev/null 2>"$WORK/err"; then
+  # Replay only the exported paths: fork commits may also touch patches/ etc.,
+  # which do not exist on the upstream base.
+  if ! git format-patch -1 --stdout --full-index "$c" -- "${PATHS[@]}" \
+    | git -C "$STACK" am --3way --keep-cr >/dev/null 2>"$WORK/err"; then
     echo "error: commit $(git log -1 --format='%h %s' "$c") does not replay onto $BASE:" >&2
     git -C "$STACK" diff --name-only --diff-filter=U | sed 's/^/    /' >&2
     sed 's/^/    /' "$WORK/err" >&2
-    git -C "$STACK" cherry-pick --abort >/dev/null 2>&1 || true
+    git -C "$STACK" am --abort >/dev/null 2>&1 || true
     exit 1
   fi
   echo "  replayed $(git log -1 --format='%h %s' "$c")"

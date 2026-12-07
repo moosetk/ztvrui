@@ -1,0 +1,120 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: moosetk <moosetk@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 05:15:39 +0800
+Subject: [PATCH 5/5] fix(frontend): follow sortable-table guidance for the
+ Last Seen header
+
+Set aria-sort only while sorted, describe the button as sortable, announce each sort via a status region, start ascending and toggle, hide decorative icons, and let the button fill the header cell with a visible focus ring.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ .../NetworkDetail/NetworkMembers.vue          | 41 +++++++++++++++----
+ frontend/src/i18n/en.ts                       |  4 +-
+ frontend/src/i18n/zh_cn.ts                    |  4 +-
+ 3 files changed, 38 insertions(+), 11 deletions(-)
+
+diff --git a/frontend/src/components/NetworkDetail/NetworkMembers.vue b/frontend/src/components/NetworkDetail/NetworkMembers.vue
+index c6dd28d2d1dea51127707f257c070cde473a5037..ad462ce65acc9572f9e627ce6374563f75163d75 100644
+--- a/frontend/src/components/NetworkDetail/NetworkMembers.vue
++++ b/frontend/src/components/NetworkDetail/NetworkMembers.vue
+@@ -123,13 +123,25 @@ const sortedMembers = computed(() => {
+   })
+ })
+ 
++const sortStatus = ref('')
++
+ const toggleLastSeenSort = () => {
+-  const next: Record<LastSeenSort, LastSeenSort> = { none: 'desc', desc: 'asc', asc: 'none' }
+-  lastSeenSort.value = next[lastSeenSort.value]
++  lastSeenSort.value = lastSeenSort.value === 'asc' ? 'desc' : 'asc'
++  sortStatus.value = t(
++    lastSeenSort.value === 'asc'
++      ? 'network.member.sortedByLastSeenAsc'
++      : 'network.member.sortedByLastSeenDesc',
++    { count: sortedMembers.value.length },
++  )
+ }
+ 
++// Only the sorted column carries aria-sort; "none" is never set.
+ const lastSeenAriaSort = computed(() =>
+-  lastSeenSort.value === 'desc' ? 'descending' : lastSeenSort.value === 'asc' ? 'ascending' : 'none',
++  lastSeenSort.value === 'desc'
++    ? 'descending'
++    : lastSeenSort.value === 'asc'
++      ? 'ascending'
++      : undefined,
+ )
+ 
+ const fetchLastSeen = async (networkId: string) => {
+@@ -369,6 +381,8 @@ onBeforeUnmount(() => {
+       </div>
+     </div>
+ 
++    <div role="status" class="sr-only">{{ sortStatus }}</div>
++
+     <div class="overflow-x-auto rounded-xl border bg-card shadow-xs">
+       <Table>
+         <TableHeader>
+@@ -376,17 +390,26 @@ onBeforeUnmount(() => {
+             <TableHead class="w-[200px]">{{ t('network.member.name') }}</TableHead>
+             <TableHead>{{ t('network.member.id') }}</TableHead>
+             <TableHead>{{ t('network.ip') }}</TableHead>
+-            <TableHead :aria-sort="lastSeenAriaSort">
++            <TableHead scope="col" class="group/sort px-0" :aria-sort="lastSeenAriaSort">
+               <button
+                 type="button"
+-                class="inline-flex items-center gap-1 hover:text-foreground"
+-                :title="t('network.member.sortByLastSeen')"
++                class="flex h-full min-h-6 w-full items-center gap-1 rounded-sm px-2 hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
++                :aria-description="t('network.member.sortable')"
+                 @click="toggleLastSeenSort"
+               >
+                 {{ t('network.member.lastSeen') }}
+-                <ArrowDown v-if="lastSeenSort === 'desc'" class="h-3.5 w-3.5" />
+-                <ArrowUp v-else-if="lastSeenSort === 'asc'" class="h-3.5 w-3.5" />
+-                <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-50" />
++                <ArrowUp
++                  aria-hidden="true"
++                  class="hidden h-3.5 w-3.5 group-aria-[sort=ascending]/sort:inline"
++                />
++                <ArrowDown
++                  aria-hidden="true"
++                  class="hidden h-3.5 w-3.5 group-aria-[sort=descending]/sort:inline"
++                />
++                <ArrowUpDown
++                  aria-hidden="true"
++                  class="h-3.5 w-3.5 opacity-50 group-[[aria-sort]]/sort:hidden"
++                />
+               </button>
+             </TableHead>
+             <TableHead class="text-center">{{ t('network.member.authorized') }}</TableHead>
+diff --git a/frontend/src/i18n/en.ts b/frontend/src/i18n/en.ts
+index dda735e10defd8669ba40ea150573324911227ac..2b10f1867b9d3c3ea3880cbf4c80fad163b49e91 100644
+--- a/frontend/src/i18n/en.ts
++++ b/frontend/src/i18n/en.ts
+@@ -124,7 +124,9 @@ const en = {
+         'No contact recorded yet. Make sure the controller host has joined this network.',
+       noMembers: 'No members yet',
+       online: 'Online',
+-      sortByLastSeen: 'Sort by last seen',
++      sortable: 'Sortable',
++      sortedByLastSeenAsc: 'Sorted by Last Seen, ascending, {count} rows',
++      sortedByLastSeenDesc: 'Sorted by Last Seen, descending, {count} rows',
+       total: 'Total',
+       unauthorized: 'Unauthorized',
+       unnamed: 'Unnamed Member',
+diff --git a/frontend/src/i18n/zh_cn.ts b/frontend/src/i18n/zh_cn.ts
+index 163d183fef76223ceb57a26705fbad1f4aa37d70..314e5ca41a18e92f1b6a1e489b1f0a7762f3a96b 100644
+--- a/frontend/src/i18n/zh_cn.ts
++++ b/frontend/src/i18n/zh_cn.ts
+@@ -123,7 +123,9 @@ const zh_cn = {
+       neverHint: '尚无通信记录。请确认控制器宿主机已加入此网络。',
+       noMembers: '暂无成员',
+       online: '在线',
+-      sortByLastSeen: '按最后在线排序',
++      sortable: '可排序',
++      sortedByLastSeenAsc: '已按最后在线升序排列，共 {count} 行',
++      sortedByLastSeenDesc: '已按最后在线降序排列，共 {count} 行',
+       total: '全部',
+       unauthorized: '未授权',
+       unnamed: '未命名成员',
