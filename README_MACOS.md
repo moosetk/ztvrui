@@ -50,7 +50,7 @@ cat ztvrui-macos-arm64/VERSION
 ```
 
 压缩包内容：`ztvrui`（二进制）、`README_MACOS.md`、`example.config.json`、`LICENSE`、`VERSION`。
-所有历史版本见 [Releases 页面](https://github.com/moosetk/ztvrui/releases)，Release 说明中列出了对应的上游 commit 与已应用的补丁。
+所有历史版本见 [Releases 页面](https://github.com/moosetk/ztvrui/releases)。每个 Release 对应一个上游正式版本（如 `v0.3.6-macos-arm64` 对应上游 `v0.3.6`），说明中列出了上游变更与已应用的补丁。
 
 ### 2.2 解除 Gatekeeper 拦截
 
@@ -372,17 +372,23 @@ sudo zerotier-cli peers                   # 能看到其他成员节点及其 LE
 
 ### 6.1 自动同步机制
 
-工作流 [`.github/workflows/sync-and-release-macos-arm.yml`](.github/workflows/sync-and-release-macos-arm.yml) 每天 **UTC 02:00（北京时间 10:00）** 运行：
+工作流 [`.github/workflows/sync-and-release-macos-arm.yml`](.github/workflows/sync-and-release-macos-arm.yml) 每天 **UTC 02:00（北京时间 10:00）** 运行，分为「每日同步」和「跟随上游发版」两部分：
 
-1. 获取上游 `TnZzZHlp/ztvrui` 默认分支最新 commit 与最新 tag；
+**每日同步（每天都做，不发版）**
+
+1. 获取上游 `TnZzZHlp/ztvrui` 默认分支最新 commit；
 2. 在**干净的上游代码**上按顺序应用 `patches/*.patch`（每个先 `git apply --check` 预检）；
-3. 将上游合并进本 Fork 默认分支，并用 `scripts/export-patches.sh` 针对新上游刷新 `patches/`；
-4. **没有冲突** → 推送默认分支，在 Apple Silicon Runner（`macos-latest`，校验 `arm64`）上编译，发布 Release：
-   - 上游最新 commit 恰好是 tag 时：`<上游tag>-macos-arm64`（如 `v0.3.7-macos-arm64`）；
-   - 否则：`macos-arm64-<日期>-<上游短SHA>`（如 `macos-arm64-20261208-ae1f4d1`）；
-   - 附件：`ztvrui-macos-arm64.tar.gz` 与 `.sha256`；正文包含上游 commit 链接、变更列表、已应用补丁与校验方法。
-5. **有冲突** → 不发布，自动创建（或更新同名的）带 `upstream-sync-conflict` 标签的 Issue，列出失败阶段、冲突文件与报错摘要，本次运行标红。
-6. 上游与源码都没有变化时直接跳过，不重复发版（Release 正文中的 `ztvrui-build` 标记记录了上游 SHA 与源码哈希）。
+3. 没有冲突 → 将上游合并进本 Fork 默认分支，用 `scripts/export-patches.sh` 针对新上游刷新 `patches/` 并推送。这样上游一有冲突就能提前发现，不必等到上游发版。
+
+**跟随上游发版（仅当上游发布了新的 GitHub Release）**
+
+4. 读取上游最新的正式 Release（忽略草稿与预发布），例如 `v0.3.7`；若本仓库尚无 `v0.3.7-macos-arm64`：
+   - 检出上游 `v0.3.7` 这个 tag 的代码，应用 `patches/*.patch`（同样先 `git apply --check`）；
+   - 在 Apple Silicon Runner（`macos-latest`，校验 `arm64`）上编译并发布 Release **`v0.3.7-macos-arm64`**；
+   - 附件：`ztvrui-macos-arm64.tar.gz` 与 `.sha256`；正文包含上游 Release 链接、与上一个版本之间的上游变更、已应用补丁与校验方法。
+5. 上游没有新 Release 时只做同步，不编译、不发版；因此每个本仓库的 Release 都严格对应一个上游版本。
+6. **任一环节有冲突** → 不发布，自动创建（或更新同名的）带 `upstream-sync-conflict` 标签的 Issue，列出失败阶段、冲突文件与报错摘要，本次运行标红。
+7. 工作流内部传递的中间制品（Release 说明）只保留 1 天；编译产物只发布到 Release，不另存。
 
 ### 6.2 首次启用
 
@@ -393,7 +399,7 @@ sudo zerotier-cli peers                   # 能看到其他成员节点及其 LE
 
 ### 6.3 手动触发构建
 
-- 网页：**Actions → Sync upstream & release macOS ARM → Run workflow**，勾选 `force_build` 可在上游无更新时强制重新编译发版；
+- 网页：**Actions → Sync upstream & release macOS ARM → Run workflow**。不勾选时与定时任务相同（同步 + 若上游有新 Release 则发版）；勾选 `force_build` 会把**上游最新 Release** 重新编译发布一次（例如补丁更新后），Tag 为 `<上游tag>-macos-arm64-r<运行编号>`；
 - 命令行：
 
   ```bash

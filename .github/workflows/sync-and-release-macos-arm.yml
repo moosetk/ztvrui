@@ -1,8 +1,11 @@
 name: Sync upstream & release macOS ARM
 
-# Daily: merge TnZzZHlp/ztvrui into this fork's default branch, verify that the
-# fork patches (patches/*.patch) still apply, and publish an Apple Silicon build.
-# Any conflict opens (or updates) an issue instead of publishing a broken build.
+# Daily: merge TnZzZHlp/ztvrui into this fork's default branch and verify that
+# the fork patches (patches/*.patch) still apply. A macOS ARM release is only
+# published when upstream publishes a new GitHub Release: the upstream release
+# tag is checked out, the patches are applied and an Apple Silicon build is
+# published as <upstream-tag>-macos-arm64. Any conflict opens (or updates) an
+# issue instead of publishing a broken build.
 
 on:
   schedule:
@@ -10,7 +13,7 @@ on:
   workflow_dispatch:
     inputs:
       force_build:
-        description: "Build and publish even if upstream has no new commits"
+        description: "Rebuild and republish the latest upstream release even if it was already released"
         type: boolean
         default: false
 
@@ -40,6 +43,7 @@ jobs:
       build_sha: ${{ steps.push.outputs.sha }}
       tag: ${{ steps.decide.outputs.tag }}
       title: ${{ steps.decide.outputs.title }}
+      upstream_release: ${{ steps.decide.outputs.upstream_release }}
     env:
       GH_TOKEN: ${{ github.token }}
       DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
@@ -59,9 +63,9 @@ jobs:
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           echo "BEFORE_SHA=$(git rev-parse HEAD)" >>"$GITHUB_ENV"
+          echo "REPORT=$RUNNER_TEMP/conflict-report.md" >>"$GITHUB_ENV"
 
       - name: Fetch upstream
-        id: upstream
         run: |
           url="https://github.com/$UPSTREAM_REPO.git"
           git remote add upstream "$url"
@@ -71,27 +75,19 @@ jobs:
             "+refs/heads/$branch:refs/remotes/upstream/$branch" \
             "+refs/tags/*:refs/upstream-tags/*"
           sha="$(git rev-parse "refs/remotes/upstream/$branch")"
-          tag="$(git for-each-ref --merged="$sha" --sort=-creatordate --count=1 \
-            --format='%(refname:lstrip=2)' refs/upstream-tags/)"
-          tag_at_head=false
-          if [ -n "$tag" ] && [ "$(git rev-parse "refs/upstream-tags/$tag^{commit}")" = "$sha" ]; then
-            tag_at_head=true
-          fi
-          if [ "$tag_at_head" = true ]; then label="$tag (${sha:0:7})"; else label="${sha:0:7}${tag:+ (after $tag)}"; fi
+
+          # Latest published (non-draft, non-prerelease) upstream GitHub Release.
+          release="$(gh api "repos/$UPSTREAM_REPO/releases/latest" --jq .tag_name 2>/dev/null || true)"
           {
             echo "UP_BRANCH=$branch"
             echo "UP_SHA=$sha"
-            echo "UP_TAG=$tag"
-            echo "UP_TAG_AT_HEAD=$tag_at_head"
-            echo "UP_LABEL=$label"
+            echo "UP_RELEASE=$release"
           } >>"$GITHUB_ENV"
-          echo "Upstream $branch: $label"
+          echo "Upstream $branch: ${sha:0:7}; latest release: ${release:-none}"
 
       - name: Check patches against clean upstream
         id: patches
         run: |
-          report="$RUNNER_TEMP/conflict-report.md"
-          echo "REPORT=$report" >>"$GITHUB_ENV"
           if ! ls patches/*.patch >/dev/null 2>&1; then
             echo "::warning::No patches/*.patch on $DEFAULT_BRANCH; skipping patch check."
             echo "conflict=false" >>"$GITHUB_OUTPUT"
@@ -99,13 +95,14 @@ jobs:
           fi
           git worktree add --quiet --detach "$RUNNER_TEMP/upstream" "$UP_SHA"
           {
-            echo "### Stage: applying \`patches/*.patch\` to clean upstream \`${UP_SHA:0:7}\`"
+            echo "### Stage: applying \`patches/*.patch\` to clean upstream \`${UP_SHA:0:7}\` (\`$UP_BRANCH\`)"
             echo
-          } >"$report"
-          if PATCH_REPORT="$report" bash scripts/apply-patches.sh "$RUNNER_TEMP/upstream" patches; then
+          } >"$REPORT"
+          if PATCH_REPORT="$REPORT" bash scripts/apply-patches.sh "$RUNNER_TEMP/upstream" patches; then
             echo "conflict=false" >>"$GITHUB_OUTPUT"
           else
             echo "conflict=true" >>"$GITHUB_OUTPUT"
+            echo "ISSUE_TITLE=Upstream sync conflict: ${UP_SHA:0:7}" >>"$GITHUB_ENV"
           fi
           git worktree remove --force "$RUNNER_TEMP/upstream"
 
@@ -118,7 +115,7 @@ jobs:
             echo "conflict=false" >>"$GITHUB_OUTPUT"
             exit 0
           fi
-          if git merge --no-edit -m "chore(sync): merge upstream $UP_LABEL" "$UP_SHA"; then
+          if git merge --no-edit -m "chore(sync): merge upstream ${UP_SHA:0:7}" "$UP_SHA"; then
             echo "conflict=false" >>"$GITHUB_OUTPUT"
           else
             files="$(git diff --name-only --diff-filter=U)"
@@ -131,6 +128,7 @@ jobs:
               while IFS= read -r f; do [ -n "$f" ] && echo "- \`$f\`"; done <<<"$files"
             } >"$REPORT"
             echo "conflict=true" >>"$GITHUB_OUTPUT"
+            echo "ISSUE_TITLE=Upstream sync conflict: ${UP_SHA:0:7}" >>"$GITHUB_ENV"
           fi
 
       - name: Refresh patches/
@@ -152,6 +150,7 @@ jobs:
             } >"$REPORT"
             git checkout -- patches
             echo "conflict=true" >>"$GITHUB_OUTPUT"
+            echo "ISSUE_TITLE=Upstream sync conflict: ${UP_SHA:0:7}" >>"$GITHUB_ENV"
             exit 0
           fi
           git add -A patches
@@ -178,6 +177,7 @@ jobs:
                   while IFS= read -r f; do echo "- \`$f\`"; done
               } >"$REPORT"
               echo "blocked=true" >>"$GITHUB_OUTPUT"
+              echo "ISSUE_TITLE=Upstream sync needs manual merge: ${UP_SHA:0:7}" >>"$GITHUB_ENV"
               exit 0
             fi
             git push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
@@ -185,23 +185,144 @@ jobs:
           echo "blocked=false" >>"$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse HEAD)" >>"$GITHUB_OUTPUT"
 
+      - name: Decide whether to release
+        id: decide
+        if: steps.push.outputs.blocked == 'false'
+        run: |
+          if [ -z "$UP_RELEASE" ]; then
+            echo "Upstream has no published release; nothing to release."
+            echo "build=false" >>"$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if ! git rev-parse --verify --quiet "refs/upstream-tags/$UP_RELEASE^{commit}" >/dev/null; then
+            echo "::error::Upstream release $UP_RELEASE has no matching tag"
+            exit 1
+          fi
+
+          tag="$UP_RELEASE-macos-arm64"
+          if gh release view "$tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            if [ "$FORCE_BUILD" != true ]; then
+              echo "$tag already released; waiting for the next upstream release."
+              echo "build=false" >>"$GITHUB_OUTPUT"
+              exit 0
+            fi
+            tag="$tag-r$GITHUB_RUN_NUMBER"
+          fi
+
+          {
+            echo "build=true"
+            echo "tag=$tag"
+            echo "title=ztvrui $UP_RELEASE · macOS ARM64"
+            echo "upstream_release=$UP_RELEASE"
+          } >>"$GITHUB_OUTPUT"
+          echo "New upstream release $UP_RELEASE -> will publish $tag"
+
+      - name: Check patches against upstream release
+        id: release_patches
+        if: steps.decide.outputs.build == 'true'
+        run: |
+          git worktree add --quiet --detach "$RUNNER_TEMP/release" "refs/upstream-tags/$UP_RELEASE^{commit}"
+          {
+            echo "### Stage: applying \`patches/*.patch\` to upstream release \`$UP_RELEASE\`"
+            echo
+          } >"$REPORT"
+          export PATCH_REPORT="$RUNNER_TEMP/release-patches.md"
+          : >"$PATCH_REPORT"
+          if bash scripts/apply-patches.sh "$RUNNER_TEMP/release" patches; then
+            echo "conflict=false" >>"$GITHUB_OUTPUT"
+          else
+            cat "$PATCH_REPORT" >>"$REPORT"
+            echo "conflict=true" >>"$GITHUB_OUTPUT"
+            echo "ISSUE_TITLE=Patch conflict with upstream release $UP_RELEASE" >>"$GITHUB_ENV"
+          fi
+          git worktree remove --force "$RUNNER_TEMP/release"
+
+      - name: Write release notes
+        if: steps.release_patches.outputs.conflict == 'false'
+        env:
+          TAG: ${{ steps.decide.outputs.tag }}
+        run: |
+          base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
+          up_url="https://github.com/$UPSTREAM_REPO"
+          rel_sha="$(git rev-parse "refs/upstream-tags/$UP_RELEASE^{commit}")"
+          fork_sha="$(git rev-parse HEAD)"
+
+          # Previous upstream release we published, from the marker in our release notes.
+          prev="$(gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].body // ""' |
+            grep -o 'ztvrui-build upstream-release=[^ ]*' | head -n 1 | sed 's/.*=//' || true)"
+          up_notes="$(gh api "repos/$UPSTREAM_REPO/releases/tags/$UP_RELEASE" --jq '.body // ""' 2>/dev/null || true)"
+
+          notes="$RUNNER_TEMP/release-notes.md"
+          {
+            echo "Native Apple Silicon (\`aarch64-apple-darwin\`) build of upstream release [\`$UP_RELEASE\`]($up_url/releases/tag/$UP_RELEASE) with this fork's patches."
+            echo
+            echo "- **Upstream release:** [\`$UP_RELEASE\`]($up_url/releases/tag/$UP_RELEASE) @ [\`${rel_sha:0:7}\`]($up_url/commit/$rel_sha)"
+            echo "- **Patches & build scripts:** [\`${fork_sha:0:7}\`]($base_url/commit/$fork_sha)"
+            echo
+            echo "### Upstream changes"
+            echo
+            if [ -n "$prev" ] && [ "$prev" != "$UP_RELEASE" ] &&
+               git rev-parse --verify --quiet "refs/upstream-tags/$prev^{commit}" >/dev/null; then
+              echo "[Compare \`$prev...$UP_RELEASE\`]($up_url/compare/$prev...$UP_RELEASE)"
+              echo
+              git log --no-merges --format="- [\`%h\`]($up_url/commit/%H) %s" \
+                "refs/upstream-tags/$prev..$rel_sha" | head -n 50
+            else
+              echo "See the [upstream release notes]($up_url/releases/tag/$UP_RELEASE)."
+            fi
+            if [ -n "$up_notes" ]; then
+              echo
+              echo "<details><summary>Upstream release notes</summary>"
+              echo
+              echo "$up_notes"
+              echo
+              echo "</details>"
+            fi
+            echo
+            echo "### Applied patches"
+            echo
+            cat "$RUNNER_TEMP/release-patches.md"
+            echo
+            for p in patches/*.patch; do
+              subject="$(sed -n 's/^Subject: \[PATCH[^]]*\] //p' "$p" | head -n 1)"
+              echo "- [\`$(basename "$p")\`]($base_url/blob/$fork_sha/$p) — $subject"
+            done
+            echo
+            echo "### Download & verify"
+            echo
+            echo '```bash'
+            echo "curl -fLO $base_url/releases/download/$TAG/ztvrui-macos-arm64.tar.gz"
+            echo "curl -fLO $base_url/releases/download/$TAG/ztvrui-macos-arm64.tar.gz.sha256"
+            echo "shasum -a 256 -c ztvrui-macos-arm64.tar.gz.sha256"
+            echo "tar -xzf ztvrui-macos-arm64.tar.gz"
+            echo "xattr -d com.apple.quarantine ztvrui-macos-arm64/ztvrui 2>/dev/null || true"
+            echo '```'
+            echo
+            echo "Setup and launchd autostart: [README_MACOS.md]($base_url/blob/$fork_sha/README_MACOS.md)"
+            echo
+            echo "<!-- ztvrui-build upstream-release=$UP_RELEASE upstream=$rel_sha -->"
+          } >"$notes"
+
+      - name: Upload release notes
+        if: steps.release_patches.outputs.conflict == 'false'
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-notes
+          path: ${{ runner.temp }}/release-notes.md
+          retention-days: 1
+
       - name: Open or update conflict issue
-        if: >-
-          steps.patches.outputs.conflict == 'true' ||
-          steps.merge.outputs.conflict == 'true' ||
-          steps.refresh.outputs.conflict == 'true' ||
-          steps.push.outputs.blocked == 'true'
+        if: env.ISSUE_TITLE != ''
         run: |
           run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-          title="Upstream sync conflict: $UP_LABEL"
           body="$RUNNER_TEMP/issue.md"
           {
-            echo "The daily upstream sync could not be completed automatically, so **no release was published**."
+            echo "The scheduled upstream sync could not be completed automatically. **Nothing was published.**"
             echo
             echo "| | |"
             echo "| --- | --- |"
-            echo "| Upstream | [\`${UP_SHA:0:7}\`](https://github.com/$UPSTREAM_REPO/commit/$UP_SHA) on \`$UP_BRANCH\` |"
-            echo "| Latest upstream tag | \`${UP_TAG:-none}\` |"
+            echo "| Upstream \`$UP_BRANCH\` | [\`${UP_SHA:0:7}\`](https://github.com/$UPSTREAM_REPO/commit/$UP_SHA) |"
+            echo "| Latest upstream release | \`${UP_RELEASE:-none}\` |"
             echo "| Fork branch | \`$DEFAULT_BRANCH\` @ \`${BEFORE_SHA:0:7}\` |"
             echo "| Workflow run | $run_url |"
             echo
@@ -214,7 +335,7 @@ jobs:
             echo "git fetch upstream"
             echo "git merge upstream/$UP_BRANCH        # resolve conflicts, then git commit"
             echo "scripts/export-patches.sh           # regenerate patches/ and verify git apply --check"
-            echo "git add patches && git commit -m \"chore(patches): refresh against upstream ${UP_SHA:0:7}\""
+            echo "git add patches && git commit -m \"chore(patches): refresh against upstream\""
             echo "git push"
             echo '```'
             echo
@@ -223,113 +344,17 @@ jobs:
 
           gh label create "$CONFLICT_LABEL" --color B60205 \
             --description "Fork patches conflict with upstream" --force >/dev/null
-          number="$(TITLE="$title" gh issue list --state open --label "$CONFLICT_LABEL" --limit 100 \
-            --json number,title --jq '.[] | select(.title == env.TITLE) | .number' | head -n 1)"
+          number="$(gh issue list --state open --label "$CONFLICT_LABEL" --limit 100 \
+            --json number,title --jq '.[] | select(.title == env.ISSUE_TITLE) | .number' | head -n 1)"
           if [ -n "$number" ]; then
             gh issue edit "$number" --body-file "$body"
             gh issue comment "$number" --body "Still failing in $run_url"
-            echo "::error::Updated issue #$number: $title"
+            echo "::error::Updated issue #$number: $ISSUE_TITLE"
           else
-            url="$(gh issue create --title "$title" --label "$CONFLICT_LABEL" --body-file "$body")"
+            url="$(gh issue create --title "$ISSUE_TITLE" --label "$CONFLICT_LABEL" --body-file "$body")"
             echo "::error::Opened $url"
           fi
           exit 1
-
-      - name: Decide whether to release
-        id: decide
-        if: steps.push.outputs.blocked == 'false'
-        run: |
-          key="$( {
-            git rev-parse HEAD:backend HEAD:frontend
-            git rev-parse HEAD:scripts/build-macos-arm.sh 2>/dev/null || true
-          } | git hash-object --stdin)"
-          key="${key:0:12}"
-          marker="ztvrui-build upstream=$UP_SHA source=$key"
-
-          gh api --paginate "repos/$GITHUB_REPOSITORY/releases?per_page=100" --jq '.[].body // ""' \
-            >"$RUNNER_TEMP/release-bodies.txt"
-          prev_up="$(grep -o 'ztvrui-build upstream=[0-9a-f]\{40\}' "$RUNNER_TEMP/release-bodies.txt" |
-            head -n 1 | sed 's/.*upstream=//' || true)"
-
-          if grep -qF "$marker" "$RUNNER_TEMP/release-bodies.txt" && [ "$FORCE_BUILD" != true ]; then
-            echo "A release for upstream ${UP_SHA:0:7} with source $key already exists; nothing to do."
-            echo "build=false" >>"$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [ "$UP_TAG_AT_HEAD" = true ]; then
-            tag="$UP_TAG-macos-arm64"
-          else
-            tag="macos-arm64-$(date -u +%Y%m%d)-${UP_SHA:0:7}"
-          fi
-          if git ls-remote --exit-code --tags origin "refs/tags/$tag" >/dev/null 2>&1; then
-            tag="$tag-r$GITHUB_RUN_NUMBER"
-          fi
-          title="ztvrui macOS ARM64 · upstream $UP_LABEL"
-
-          notes="$RUNNER_TEMP/release-notes.md"
-          base_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY"
-          {
-            echo "Native Apple Silicon (\`aarch64-apple-darwin\`) build of [$UPSTREAM_REPO](https://github.com/$UPSTREAM_REPO) with this fork's patches."
-            echo
-            echo "- **Upstream:** [\`${UP_SHA:0:7}\`](https://github.com/$UPSTREAM_REPO/commit/$UP_SHA) (\`$UP_BRANCH\`${UP_TAG:+, latest tag \`$UP_TAG\`})"
-            echo "- **Fork commit:** [\`$(git rev-parse --short HEAD)\`]($base_url/commit/$(git rev-parse HEAD))"
-            echo
-            echo "### Upstream changes"
-            echo
-            if [ -n "$prev_up" ] && [ "$prev_up" != "$UP_SHA" ] && git cat-file -e "$prev_up^{commit}" 2>/dev/null; then
-              echo "[Compare \`${prev_up:0:7}...${UP_SHA:0:7}\`](https://github.com/$UPSTREAM_REPO/compare/$prev_up...$UP_SHA)"
-              echo
-              git log --no-merges --format="- [\`%h\`](https://github.com/$UPSTREAM_REPO/commit/%H) %s" \
-                "$prev_up..$UP_SHA" | head -n 50
-            elif [ "$prev_up" = "$UP_SHA" ]; then
-              echo "No upstream changes since the previous release (rebuild of fork changes or forced build)."
-            else
-              echo "First release from this workflow. Recent upstream commits:"
-              echo
-              git log --no-merges -n 10 --format="- [\`%h\`](https://github.com/$UPSTREAM_REPO/commit/%H) %s" "$UP_SHA"
-            fi
-            echo
-            echo "### Applied patches"
-            echo
-            if ls patches/*.patch >/dev/null 2>&1; then
-              for p in patches/*.patch; do
-                subject="$(sed -n 's/^Subject: \[PATCH[^]]*\] //p' "$p" | head -n 1)"
-                echo "- [\`$(basename "$p")\`]($base_url/blob/$(git rev-parse HEAD)/$p) — $subject"
-              done
-            else
-              echo "_None_"
-            fi
-            echo
-            echo "### Download & verify"
-            echo
-            echo '```bash'
-            echo "curl -LO $base_url/releases/download/$tag/ztvrui-macos-arm64.tar.gz"
-            echo "curl -LO $base_url/releases/download/$tag/ztvrui-macos-arm64.tar.gz.sha256"
-            echo "shasum -a 256 -c ztvrui-macos-arm64.tar.gz.sha256"
-            echo "tar -xzf ztvrui-macos-arm64.tar.gz"
-            echo "xattr -d com.apple.quarantine ztvrui-macos-arm64/ztvrui 2>/dev/null || true"
-            echo '```'
-            echo
-            echo "Setup and launchd autostart: [README_MACOS.md]($base_url/blob/$(git rev-parse HEAD)/README_MACOS.md)"
-            echo
-            echo "<!-- $marker -->"
-          } >"$notes"
-
-          {
-            echo "build=true"
-            echo "tag=$tag"
-            echo "title=$title"
-          } >>"$GITHUB_OUTPUT"
-          echo "Will release $tag"
-
-      - name: Upload release notes
-        if: steps.decide.outputs.build == 'true'
-        uses: actions/upload-artifact@v4
-        with:
-          name: release-notes
-          path: ${{ runner.temp }}/release-notes.md
-          retention-days: 7
 
   build:
     name: Build & release (aarch64-apple-darwin)
@@ -340,11 +365,13 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       TAG: ${{ needs.sync.outputs.tag }}
       BUILD_SHA: ${{ needs.sync.outputs.build_sha }}
+      UP_RELEASE: ${{ needs.sync.outputs.upstream_release }}
     steps:
-      - name: Checkout synced source
+      - name: Checkout fork (patches & build scripts)
         uses: actions/checkout@v4
         with:
           ref: ${{ needs.sync.outputs.build_sha }}
+          fetch-depth: 0
 
       - name: Verify Apple Silicon runner
         run: |
@@ -354,6 +381,15 @@ jobs:
             echo "::error::Expected an arm64 runner, got $arch"
             exit 1
           fi
+
+      - name: Check out upstream release and apply patches
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git fetch --quiet --no-tags "https://github.com/$UPSTREAM_REPO.git" \
+            "+refs/tags/$UP_RELEASE:refs/upstream-tags/$UP_RELEASE"
+          git worktree add --quiet --detach "$RUNNER_TEMP/src" "refs/upstream-tags/$UP_RELEASE^{commit}"
+          bash scripts/apply-patches.sh "$RUNNER_TEMP/src" patches
 
       - name: Set up Node.js
         uses: actions/setup-node@v4
@@ -372,10 +408,12 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
-          workspaces: backend
+          workspaces: ${{ runner.temp }}/src/backend
 
       - name: Build and package
-        run: scripts/build-macos-arm.sh --package --version "$TAG" --out "$RUNNER_TEMP/out"
+        run: |
+          scripts/build-macos-arm.sh --src "$RUNNER_TEMP/src" --package \
+            --version "$TAG" --out "$RUNNER_TEMP/out"
 
       - name: Download release notes
         uses: actions/download-artifact@v4
