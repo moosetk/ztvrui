@@ -7,6 +7,8 @@
 
 **当前支持语言：[简体中文](README_CN.md) (zh-CN), [English](README.md) (en)**
 
+> 🍎 **macOS（Apple Silicon）用户**：原生 `aarch64-apple-darwin` 构建、launchd 开机自启与成员「最后在线」列，请参阅 **[README_MACOS.md](README_MACOS.md)** · [下载最新版](https://github.com/moosetk/ztvrui/releases/latest)
+
 ## 功能特性
 
 - 网络列表查看、新建网络、二维码扫码加入以及密码 + 网络 ID 双重确认删除

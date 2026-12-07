@@ -7,6 +7,8 @@
 
 **Now Support Language：[简体中文](README_CN.md) (zh-CN), [English](README.md) (en)**
 
+> 🍎 **macOS (Apple Silicon) users:** native `aarch64-apple-darwin` builds, launchd autostart and the **Last Seen** member column — see **[README_MACOS.md](README_MACOS.md)** (中文) · [Releases](https://github.com/moosetk/ztvrui/releases/latest)
+
 ## Features
 
 - Network list, creation, QR code sharing, and password/ID-protected deletion
