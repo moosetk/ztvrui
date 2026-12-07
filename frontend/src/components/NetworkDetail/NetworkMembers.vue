@@ -44,6 +44,7 @@ interface LastSeenView {
   state: 'online' | 'offline' | 'never'
   label: string
   title: string
+  datetime?: string
 }
 
 const route = useRoute()
@@ -87,13 +88,15 @@ const lastSeenViews = computed(() => {
   for (const member of members.value) {
     const info = lastSeenById.value[member.id.toLowerCase()]
     const title = info?.lastSeen ? formatAbsoluteTime(info.lastSeen) : t('network.member.neverHint')
+    const datetime = info?.lastSeen ? new Date(info.lastSeen).toISOString() : undefined
     if (info?.online) {
-      views[member.id] = { state: 'online', label: t('network.member.online'), title }
+      views[member.id] = { state: 'online', label: t('network.member.online'), title, datetime }
     } else if (info?.lastSeen) {
       views[member.id] = {
         state: 'offline',
         label: formatRelativeTime(info.lastSeen, serverNow.value, locale.value),
         title,
+        datetime,
       }
     } else {
       views[member.id] = { state: 'never', label: t('network.member.never'), title }
@@ -456,17 +459,31 @@ onBeforeUnmount(() => {
             </TableCell>
 
             <TableCell class="whitespace-nowrap text-sm">
-              <span
-                v-if="lastSeenViews[member.id]?.state === 'online'"
-                class="inline-flex items-center gap-1.5 font-medium text-green-600 dark:text-green-500"
+              <component
+                :is="lastSeenViews[member.id]?.datetime ? 'time' : 'span'"
+                :datetime="lastSeenViews[member.id]?.datetime"
                 :title="lastSeenViews[member.id]?.title"
+                :tabindex="lastSeenViews[member.id] ? 0 : undefined"
+                class="group inline-flex items-center gap-1.5 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
+                :class="
+                  lastSeenViews[member.id]?.state === 'online'
+                    ? 'font-medium text-green-600 dark:text-green-500'
+                    : 'text-muted-foreground'
+                "
               >
-                <span class="h-2 w-2 rounded-full bg-green-500" />
-                {{ lastSeenViews[member.id]?.label }}
-              </span>
-              <span v-else class="text-muted-foreground" :title="lastSeenViews[member.id]?.title">
+                <span
+                  v-if="lastSeenViews[member.id]?.state === 'online'"
+                  class="h-2 w-2 rounded-full bg-green-500"
+                  aria-hidden="true"
+                />
                 {{ lastSeenViews[member.id]?.label ?? '-' }}
-              </span>
+                <span
+                  v-if="lastSeenViews[member.id]"
+                  class="sr-only font-normal text-muted-foreground group-focus-visible:not-sr-only"
+                >
+                  ({{ lastSeenViews[member.id]?.title }})
+                </span>
+              </component>
             </TableCell>
 
             <TableCell class="text-center">
