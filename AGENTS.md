@@ -1,5 +1,16 @@
 # AGENTS.md
 
+> **全局规则以 [`moosetk/agent-guide`](https://github.com/moosetk/agent-guide) 为准。** 本 fork 的进度、决策与发版策略见 [`HANDOFF.md`](./HANDOFF.md)，接手前先读它，换手前更新它。
+>
+> 红线速览：
+> - 先读 `AGENTS.md` / `HANDOFF.md`、`git status` 和最近提交，接着做，不重做已完成的工作。
+> - 测试/调试构建制品（Actions artifacts）只保留 1 天；正式 Release 的发布包和日志不改保留策略、不删除。
+> - token、密码等秘密不进代码和文档；README 写全从零部署的步骤。
+> - 仓库文档里不写本机绝对路径（`/Users/<用户名>/...`），用仓库相对路径或 `~/`。
+> - 改 Web UI 前先用 `npx -y modern-web-guidance@latest search/retrieve` 查阅指南；未达 Baseline Widely available 的特性必须按指南降级。
+> - 新应用的包名 / Bundle ID 以 `com.moose.` 开头，不擅自改已有的。
+> - ZeroTier controller 等长期控制面不部署在临时 VPS 上。
+
 This file provides guidelines for agentic coding agents working on the ZTVRUI project.
 
 ## Project Overview
