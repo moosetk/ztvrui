@@ -123,13 +123,25 @@ const sortedMembers = computed(() => {
   })
 })
 
+const sortStatus = ref('')
+
 const toggleLastSeenSort = () => {
-  const next: Record<LastSeenSort, LastSeenSort> = { none: 'desc', desc: 'asc', asc: 'none' }
-  lastSeenSort.value = next[lastSeenSort.value]
+  lastSeenSort.value = lastSeenSort.value === 'asc' ? 'desc' : 'asc'
+  sortStatus.value = t(
+    lastSeenSort.value === 'asc'
+      ? 'network.member.sortedByLastSeenAsc'
+      : 'network.member.sortedByLastSeenDesc',
+    { count: sortedMembers.value.length },
+  )
 }
 
+// Only the sorted column carries aria-sort; "none" is never set.
 const lastSeenAriaSort = computed(() =>
-  lastSeenSort.value === 'desc' ? 'descending' : lastSeenSort.value === 'asc' ? 'ascending' : 'none',
+  lastSeenSort.value === 'desc'
+    ? 'descending'
+    : lastSeenSort.value === 'asc'
+      ? 'ascending'
+      : undefined,
 )
 
 const fetchLastSeen = async (networkId: string) => {
@@ -369,6 +381,8 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
+    <div role="status" class="sr-only">{{ sortStatus }}</div>
+
     <div class="overflow-x-auto rounded-xl border bg-card shadow-xs">
       <Table>
         <TableHeader>
@@ -376,17 +390,26 @@ onBeforeUnmount(() => {
             <TableHead class="w-[200px]">{{ t('network.member.name') }}</TableHead>
             <TableHead>{{ t('network.member.id') }}</TableHead>
             <TableHead>{{ t('network.ip') }}</TableHead>
-            <TableHead :aria-sort="lastSeenAriaSort">
+            <TableHead scope="col" class="group/sort px-0" :aria-sort="lastSeenAriaSort">
               <button
                 type="button"
-                class="inline-flex items-center gap-1 hover:text-foreground"
-                :title="t('network.member.sortByLastSeen')"
+                class="flex h-full min-h-6 w-full items-center gap-1 rounded-sm px-2 hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
+                :aria-description="t('network.member.sortable')"
                 @click="toggleLastSeenSort"
               >
                 {{ t('network.member.lastSeen') }}
-                <ArrowDown v-if="lastSeenSort === 'desc'" class="h-3.5 w-3.5" />
-                <ArrowUp v-else-if="lastSeenSort === 'asc'" class="h-3.5 w-3.5" />
-                <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-50" />
+                <ArrowUp
+                  aria-hidden="true"
+                  class="hidden h-3.5 w-3.5 group-aria-[sort=ascending]/sort:inline"
+                />
+                <ArrowDown
+                  aria-hidden="true"
+                  class="hidden h-3.5 w-3.5 group-aria-[sort=descending]/sort:inline"
+                />
+                <ArrowUpDown
+                  aria-hidden="true"
+                  class="h-3.5 w-3.5 opacity-50 group-[[aria-sort]]/sort:hidden"
+                />
               </button>
             </TableHead>
             <TableHead class="text-center">{{ t('network.member.authorized') }}</TableHead>
