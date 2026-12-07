@@ -1,0 +1,811 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: moosetk <moosetk@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 04:21:26 +0800
+Subject: [PATCH 2/3] feat(backend): track member last seen time via ZeroTier
+ /peer
+
+Poll the local ZeroTier /peer API every 30s and keep the newest
+paths[].lastReceive per node in memory. The cache is flushed to
+last_seen.json next to config.json at most once a minute and on
+SIGINT/SIGTERM, so the last seen time survives peers disappearing
+from /peer and process restarts.
+
+New endpoint GET /api/network/{networkId}/last-seen (JWT or API key)
+returns {now, onlineThresholdMs, members: {id: {lastSeen, online}}}.
+A node is online when heard from within 3 minutes; unknown nodes and
+unreachable ZeroTier degrade to lastSeen: null instead of an error.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ backend/Cargo.lock                |  11 +
+ backend/Cargo.toml                |   2 +-
+ backend/src/handlers/last_seen.rs |  72 +++++
+ backend/src/handlers/mod.rs       |   2 +
+ backend/src/main.rs               |  29 ++
+ backend/src/routes/mod.rs         |  13 +-
+ backend/src/services/config.rs    |   4 +
+ backend/src/services/last_seen.rs | 456 ++++++++++++++++++++++++++++++
+ backend/src/services/mod.rs       |   2 +
+ backend/src/services/zerotier.rs  |  19 ++
+ backend/src/state.rs              |   9 +-
+ 11 files changed, 616 insertions(+), 3 deletions(-)
+ create mode 100644 backend/src/handlers/last_seen.rs
+ create mode 100644 backend/src/services/last_seen.rs
+
+diff --git a/backend/Cargo.lock b/backend/Cargo.lock
+index 219d2ca4ed589e366390b3a88f0eb0b5857e297d..88c7b9f0a94ffd4f9f554482122ef199b4c36f87 100644
+--- a/backend/Cargo.lock
++++ b/backend/Cargo.lock
+@@ -1412,6 +1412,16 @@ version = "1.3.0"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+ checksum = "0fda2ff0d084019ba4d7c6f371c95d8fd75ce3524c3cb8fb653a3023f6323e64"
+ 
++[[package]]
++name = "signal-hook-registry"
++version = "1.4.9"
++source = "registry+https://github.com/rust-lang/crates.io-index"
++checksum = "e8688983a5d291cd2220e0f2823aa7b29a2c221ae7066b5815408ea3a3808a34"
++dependencies = [
++ "errno",
++ "libc",
++]
++
+ [[package]]
+ name = "simple_asn1"
+ version = "0.6.3"
+@@ -1625,6 +1635,7 @@ dependencies = [
+  "libc",
+  "mio",
+  "pin-project-lite",
++ "signal-hook-registry",
+  "slab",
+  "socket2 0.6.0",
+  "tokio-macros",
+diff --git a/backend/Cargo.toml b/backend/Cargo.toml
+index 6b371fe0a9a5a07f60ddefe79977c286eed26092..058f71c4e50dcce70885f2b047e3f9dabdac726e 100644
+--- a/backend/Cargo.toml
++++ b/backend/Cargo.toml
+@@ -9,7 +9,7 @@ axum = "0.8.6"
+ tower-http = { version = "0.6.6", features = ["trace"] }
+ 
+ # Async runtime
+-tokio = { version = "1.43.1", features = ["fs", "macros", "net", "rt-multi-thread", "sync"] }
++tokio = { version = "1.43.1", features = ["fs", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+ 
+ # Serialization
+ serde = { version = "1.0.216", features = ["derive"] }
+diff --git a/backend/src/handlers/last_seen.rs b/backend/src/handlers/last_seen.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..9efc05b302a6f1cfc5dbb88c63c5be0b22b9c3ac
+--- /dev/null
++++ b/backend/src/handlers/last_seen.rs
+@@ -0,0 +1,72 @@
++use axum::{
++    extract::{Path, State},
++    Json,
++};
++use serde_json::{json, Map, Value};
++
++use crate::error::{AppError, Result};
++use crate::services::last_seen::{now_ms, ONLINE_THRESHOLD_MS};
++use crate::state::AppState;
++
++fn is_network_id(id: &str) -> bool {
++    id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++/// Last seen time and online state for every member of a controller network.
++/// Members never heard from (or when ZeroTier is unreachable) get `lastSeen: null`.
++pub async fn get_network_last_seen(
++    State(app_state): State<AppState>,
++    Path(network_id): Path<String>,
++) -> Result<Json<Value>> {
++    if !is_network_id(&network_id) {
++        return Err(AppError::BadRequest("Invalid network ID".to_string()));
++    }
++
++    app_state.last_seen.refresh().await;
++
++    let member_ids: Vec<String> = match app_state
++        .zerotier
++        .get_json(&format!("/controller/network/{}/member", network_id))
++        .await
++    {
++        Ok(Value::Object(members)) => members.keys().cloned().collect(),
++        Ok(_) => Vec::new(),
++        Err(e) => {
++            tracing::debug!("Last seen: failed to list members of {}: {}", network_id, e);
++            Vec::new()
++        }
++    };
++
++    let now = now_ms();
++    let members: Map<String, Value> = app_state
++        .last_seen
++        .lookup(&member_ids, now)
++        .await
++        .into_iter()
++        .map(|(id, info)| {
++            (
++                id,
++                json!({ "lastSeen": info.last_seen, "online": info.online }),
++            )
++        })
++        .collect();
++
++    Ok(Json(json!({
++        "now": now,
++        "onlineThresholdMs": ONLINE_THRESHOLD_MS,
++        "members": members,
++    })))
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++
++    #[test]
++    fn validates_network_ids() {
++        assert!(is_network_id("0123456789abcdef"));
++        assert!(!is_network_id("0123456789abcde"));
++        assert!(!is_network_id("0123456789abcdeg"));
++        assert!(!is_network_id("../../status0000"));
++    }
++}
+diff --git a/backend/src/handlers/mod.rs b/backend/src/handlers/mod.rs
+index 3d3c4abbce0b399eb611eefb59f6087bd1f0d2ad..f6e76b2d844fcc2a1dbb035c5a10e8ee34c57113 100644
+--- a/backend/src/handlers/mod.rs
++++ b/backend/src/handlers/mod.rs
+@@ -1,7 +1,9 @@
+ pub mod auth;
++pub mod last_seen;
+ pub mod static_files;
+ pub mod zerotier;
+ 
+ pub use auth::*;
++pub use last_seen::*;
+ pub use static_files::*;
+ pub use zerotier::*;
+diff --git a/backend/src/main.rs b/backend/src/main.rs
+index a33795c11b88e156e0975ecc26bb74e7b5217cbe..55d2dab9997133e7e98573b862f27afbcc9a7597 100644
+--- a/backend/src/main.rs
++++ b/backend/src/main.rs
+@@ -38,6 +38,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+     // Initialize services
+     let config_service = ConfigService::new(args.config)?;
+     let app_state = AppState::new(config_service.clone());
++    app_state.last_seen.spawn_poller();
+ 
+     // Build the application router
+     let app = app_routes(app_state.clone());
+@@ -52,7 +53,35 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
+         listener,
+         app.into_make_service_with_connect_info::<std::net::SocketAddr>(),
+     )
++    .with_graceful_shutdown(shutdown_signal())
+     .await?;
+ 
++    app_state.last_seen.persist(true).await;
++
+     Ok(())
+ }
++
++async fn shutdown_signal() {
++    let ctrl_c = async {
++        let _ = tokio::signal::ctrl_c().await;
++    };
++
++    #[cfg(unix)]
++    let terminate = async {
++        match tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
++            Ok(mut signal) => {
++                signal.recv().await;
++            }
++            Err(_) => std::future::pending::<()>().await,
++        }
++    };
++
++    #[cfg(not(unix))]
++    let terminate = std::future::pending::<()>();
++
++    tokio::select! {
++        _ = ctrl_c => {},
++        _ = terminate => {},
++    }
++    tracing::info!("Shutting down");
++}
+diff --git a/backend/src/routes/mod.rs b/backend/src/routes/mod.rs
+index 1b59f57fd118ac059a3d734bfaab0e3392d3ff1e..85aeff17921b93fa2f41d9982da49de3b32f54ae 100644
+--- a/backend/src/routes/mod.rs
++++ b/backend/src/routes/mod.rs
+@@ -6,7 +6,7 @@ use axum::{
+     http::{header, HeaderValue},
+     middleware::{from_fn, from_fn_with_state, Next},
+     response::Response,
+-    routing::{any, post},
++    routing::{any, get, post},
+     Router,
+ };
+ 
+@@ -50,9 +50,20 @@ pub fn app_routes(app_state: AppState) -> Router {
+             crate::middleware::auth_middleware,
+         ));
+ 
++    let last_seen_routes = Router::new()
++        .route(
++            "/network/{network_id}/last-seen",
++            get(get_network_last_seen),
++        )
++        .layer(from_fn_with_state(
++            app_state.clone(),
++            crate::middleware::auth_or_api_key_middleware,
++        ));
++
+     let api_routes = Router::new()
+         .route("/login", post(login))
+         .merge(protected_api_routes)
++        .merge(last_seen_routes)
+         .fallback(|| async { AppError::NotFound })
+         .layer(from_fn(no_store_cache_middleware));
+ 
+diff --git a/backend/src/services/config.rs b/backend/src/services/config.rs
+index a1f1b9e50331b57b687668b38eb1a218b1c7b0e5..f474ce6d7d30cf4fdf136e39557d4bf72a099f8d 100644
+--- a/backend/src/services/config.rs
++++ b/backend/src/services/config.rs
+@@ -43,6 +43,10 @@ impl ConfigService {
+         })
+     }
+ 
++    pub fn config_path(&self) -> &str {
++        &self.config_path
++    }
++
+     pub fn get_config(&self) -> Arc<AppConfig> {
+         self.config.load_full()
+     }
+diff --git a/backend/src/services/last_seen.rs b/backend/src/services/last_seen.rs
+new file mode 100644
+index 0000000000000000000000000000000000000000..1c7d4491d79d377a3f7c9fbac99a4a9c512e27fd
+--- /dev/null
++++ b/backend/src/services/last_seen.rs
+@@ -0,0 +1,456 @@
++use std::collections::HashMap;
++use std::fs::OpenOptions;
++use std::io::Write;
++use std::path::{Path, PathBuf};
++use std::sync::Arc;
++use std::time::{Duration, SystemTime, UNIX_EPOCH};
++
++use serde::{Deserialize, Serialize};
++use serde_json::Value;
++use tokio::sync::{Mutex, RwLock};
++
++use crate::error::{AppError, Result};
++use crate::services::ZeroTierService;
++
++/// A node counts as online when we received a packet from it within this window.
++pub const ONLINE_THRESHOLD_MS: u64 = 3 * 60 * 1000;
++pub const LAST_SEEN_FILE_NAME: &str = "last_seen.json";
++
++const POLL_INTERVAL: Duration = Duration::from_secs(30);
++const MIN_REFRESH_INTERVAL_MS: u64 = 5_000;
++const PERSIST_INTERVAL_MS: u64 = 60_000;
++/// Reject timestamps too far in the future (clock skew or garbage data).
++const MAX_FUTURE_SKEW_MS: u64 = 24 * 60 * 60 * 1000;
++const FILE_VERSION: u32 = 1;
++
++#[derive(Debug, Default, Serialize, Deserialize)]
++struct LastSeenFile {
++    version: u32,
++    nodes: HashMap<String, u64>,
++}
++
++#[derive(Default)]
++struct Inner {
++    nodes: HashMap<String, u64>,
++    self_address: Option<String>,
++    dirty: bool,
++    last_poll_ms: u64,
++    last_persist_ms: u64,
++}
++
++#[derive(Debug, Clone, Copy, PartialEq, Eq)]
++pub struct MemberLastSeen {
++    pub last_seen: Option<u64>,
++    pub online: bool,
++}
++
++/// Tracks the most recent time each ZeroTier node was heard from, using
++/// `paths[].lastReceive` from the local `/peer` API. Values are kept in memory
++/// and persisted to a small JSON file so they survive peers dropping out of
++/// `/peer` and process restarts.
++#[derive(Clone)]
++pub struct LastSeenService {
++    zerotier: ZeroTierService,
++    path: Arc<PathBuf>,
++    inner: Arc<RwLock<Inner>>,
++    poll_lock: Arc<Mutex<()>>,
++}
++
++pub fn now_ms() -> u64 {
++    SystemTime::now()
++        .duration_since(UNIX_EPOCH)
++        .map(|d| d.as_millis() as u64)
++        .unwrap_or(0)
++}
++
++/// `last_seen.json` lives next to the config file.
++pub fn last_seen_path_for_config(config_path: &str) -> PathBuf {
++    match Path::new(config_path).parent() {
++        Some(dir) if !dir.as_os_str().is_empty() => dir.join(LAST_SEEN_FILE_NAME),
++        _ => PathBuf::from(LAST_SEEN_FILE_NAME),
++    }
++}
++
++pub fn is_node_id(id: &str) -> bool {
++    id.len() == 10 && id.bytes().all(|b| b.is_ascii_hexdigit())
++}
++
++fn json_u64(value: &Value) -> Option<u64> {
++    value
++        .as_u64()
++        .or_else(|| value.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
++}
++
++/// Extract `(nodeId, latest lastReceive)` pairs from a `/peer` response.
++pub fn extract_peer_last_receive(peers: &Value, now: u64) -> Vec<(String, u64)> {
++    let Some(peers) = peers.as_array() else {
++        return Vec::new();
++    };
++
++    peers
++        .iter()
++        .filter_map(|peer| {
++            let address = peer.get("address")?.as_str()?.to_ascii_lowercase();
++            if !is_node_id(&address) {
++                return None;
++            }
++            let latest = peer
++                .get("paths")?
++                .as_array()?
++                .iter()
++                .filter_map(|path| path.get("lastReceive").and_then(json_u64))
++                .filter(|ts| *ts > 0 && *ts <= now.saturating_add(MAX_FUTURE_SKEW_MS))
++                .max()?;
++            Some((address, latest))
++        })
++        .collect()
++}
++
++fn merge_observations(nodes: &mut HashMap<String, u64>, observations: Vec<(String, u64)>) -> bool {
++    let mut changed = false;
++    for (id, ts) in observations {
++        let entry = nodes.entry(id).or_insert(0);
++        if ts > *entry {
++            *entry = ts;
++            changed = true;
++        }
++    }
++    changed
++}
++
++fn load_file(path: &Path) -> HashMap<String, u64> {
++    let content = match std::fs::read_to_string(path) {
++        Ok(content) => content,
++        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
++        Err(e) => {
++            tracing::warn!("Failed to read {}: {}", path.display(), e);
++            return HashMap::new();
++        }
++    };
++
++    match serde_json::from_str::<LastSeenFile>(&content) {
++        Ok(file) => file
++            .nodes
++            .into_iter()
++            .filter(|(id, ts)| is_node_id(id) && *ts > 0)
++            .map(|(id, ts)| (id.to_ascii_lowercase(), ts))
++            .collect(),
++        Err(e) => {
++            tracing::warn!("Ignoring malformed {}: {}", path.display(), e);
++            HashMap::new()
++        }
++    }
++}
++
++fn write_file_atomically(path: &Path, content: &str) -> Result<()> {
++    let tmp_path = path.with_extension("json.tmp");
++
++    let mut options = OpenOptions::new();
++    options.write(true).create(true).truncate(true);
++    #[cfg(unix)]
++    {
++        use std::os::unix::fs::OpenOptionsExt;
++        options.mode(0o600);
++    }
++
++    {
++        let mut file = options.open(&tmp_path)?;
++        file.write_all(content.as_bytes())?;
++        let _ = file.sync_all();
++    }
++
++    if let Err(e) = std::fs::rename(&tmp_path, path) {
++        let _ = std::fs::remove_file(&tmp_path);
++        return Err(AppError::IoError(e));
++    }
++    Ok(())
++}
++
++impl LastSeenService {
++    pub fn new(zerotier: ZeroTierService, path: PathBuf) -> Self {
++        let nodes = load_file(&path);
++        tracing::info!(
++            "Last seen cache: {} ({} nodes)",
++            path.display(),
++            nodes.len()
++        );
++
++        Self {
++            zerotier,
++            path: Arc::new(path),
++            inner: Arc::new(RwLock::new(Inner {
++                nodes,
++                ..Inner::default()
++            })),
++            poll_lock: Arc::new(Mutex::new(())),
++        }
++    }
++
++    /// Poll `/peer` in the background and flush the cache periodically.
++    pub fn spawn_poller(&self) {
++        let service = self.clone();
++        tokio::spawn(async move {
++            let mut ticker = tokio::time::interval(POLL_INTERVAL);
++            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
++            loop {
++                ticker.tick().await;
++                service.refresh().await;
++                service.persist(false).await;
++            }
++        });
++    }
++
++    /// Pull fresh data from `/peer`, rate-limited so frequent UI polling does not
++    /// hammer the ZeroTier service. Failures are logged and leave the cache intact.
++    pub async fn refresh(&self) {
++        let Ok(_guard) = self.poll_lock.try_lock() else {
++            return;
++        };
++
++        let now = now_ms();
++        let needs_self_address = {
++            let inner = self.inner.read().await;
++            if now.saturating_sub(inner.last_poll_ms) < MIN_REFRESH_INTERVAL_MS {
++                return;
++            }
++            inner.self_address.is_none()
++        };
++
++        let self_address = if needs_self_address {
++            match self.zerotier.get_json("/status").await {
++                Ok(status) => status
++                    .get("address")
++                    .and_then(Value::as_str)
++                    .map(str::to_ascii_lowercase)
++                    .filter(|a| is_node_id(a)),
++                Err(e) => {
++                    tracing::debug!("Last seen: failed to query /status: {}", e);
++                    None
++                }
++            }
++        } else {
++            None
++        };
++
++        let observations = match self.zerotier.get_json("/peer").await {
++            Ok(peers) => Some(extract_peer_last_receive(&peers, now)),
++            Err(e) => {
++                tracing::debug!("Last seen: failed to query /peer: {}", e);
++                None
++            }
++        };
++
++        let mut inner = self.inner.write().await;
++        inner.last_poll_ms = now;
++        if self_address.is_some() {
++            inner.self_address = self_address;
++        }
++        if let Some(observations) = observations {
++            if merge_observations(&mut inner.nodes, observations) {
++                inner.dirty = true;
++            }
++        }
++    }
++
++    /// Write the cache to disk if it changed. Without `force`, writes are throttled.
++    pub async fn persist(&self, force: bool) {
++        let content = {
++            let mut inner = self.inner.write().await;
++            let now = now_ms();
++            if !inner.dirty
++                || (!force && now.saturating_sub(inner.last_persist_ms) < PERSIST_INTERVAL_MS)
++            {
++                return;
++            }
++            let file = LastSeenFile {
++                version: FILE_VERSION,
++                nodes: inner.nodes.clone(),
++            };
++            match serde_json::to_string_pretty(&file) {
++                Ok(content) => {
++                    inner.dirty = false;
++                    inner.last_persist_ms = now;
++                    content
++                }
++                Err(e) => {
++                    tracing::warn!("Failed to serialize last seen cache: {}", e);
++                    return;
++                }
++            }
++        };
++
++        let path = Arc::clone(&self.path);
++        let result =
++            tokio::task::spawn_blocking(move || write_file_atomically(&path, &content)).await;
++        if !matches!(result, Ok(Ok(()))) {
++            tracing::warn!("Failed to write {}", self.path.display());
++            self.inner.write().await.dirty = true;
++        }
++    }
++
++    /// Last seen info for the given member IDs. The controller host itself never
++    /// appears in `/peer`, so it is always reported as online.
++    pub async fn lookup(&self, member_ids: &[String], now: u64) -> HashMap<String, MemberLastSeen> {
++        let inner = self.inner.read().await;
++        member_ids
++            .iter()
++            .map(|id| {
++                let id = id.to_ascii_lowercase();
++                let info = if inner.self_address.as_deref() == Some(id.as_str()) {
++                    MemberLastSeen {
++                        last_seen: Some(now),
++                        online: true,
++                    }
++                } else {
++                    let last_seen = inner.nodes.get(&id).copied();
++                    MemberLastSeen {
++                        last_seen,
++                        online: last_seen
++                            .is_some_and(|ts| now.saturating_sub(ts) <= ONLINE_THRESHOLD_MS),
++                    }
++                };
++                (id, info)
++            })
++            .collect()
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::*;
++    use crate::models::ZeroTierConfig;
++    use serde_json::json;
++
++    fn test_service(path: PathBuf) -> LastSeenService {
++        LastSeenService::new(
++            ZeroTierService::new(ZeroTierConfig {
++                auth_token: "token".to_string(),
++                auth_token_file: None,
++                address: "http://127.0.0.1:1".to_string(),
++            }),
++            path,
++        )
++    }
++
++    fn temp_path(suffix: &str) -> PathBuf {
++        std::env::temp_dir().join(format!(
++            "ztvrui_test_last_seen_{}_{}_{}.json",
++            suffix,
++            std::process::id(),
++            now_ms()
++        ))
++    }
++
++    #[test]
++    fn extracts_latest_last_receive_per_peer() {
++        let now = 1_765_000_000_000;
++        let peers = json!([
++            {
++                "address": "ABCDEF0123",
++                "paths": [
++                    { "lastReceive": now - 5_000, "active": true },
++                    { "lastReceive": now - 1_000, "active": false }
++                ]
++            },
++            { "address": "1111111111", "paths": [] },
++            { "address": "2222222222" },
++            { "address": "not-a-node", "paths": [{ "lastReceive": now }] },
++            { "address": "3333333333", "paths": [{ "lastReceive": now + MAX_FUTURE_SKEW_MS + 1 }] },
++            { "address": "4444444444", "paths": [{ "lastReceive": 0 }] }
++        ]);
++
++        assert_eq!(
++            extract_peer_last_receive(&peers, now),
++            vec![("abcdef0123".to_string(), now - 1_000)]
++        );
++        assert!(extract_peer_last_receive(&json!({"error": "x"}), now).is_empty());
++    }
++
++    #[test]
++    fn merge_keeps_newest_timestamp() {
++        let mut nodes = HashMap::from([("abcdef0123".to_string(), 200)]);
++        assert!(!merge_observations(
++            &mut nodes,
++            vec![("abcdef0123".to_string(), 100)]
++        ));
++        assert!(merge_observations(
++            &mut nodes,
++            vec![
++                ("abcdef0123".to_string(), 300),
++                ("1234567890".to_string(), 50)
++            ]
++        ));
++        assert_eq!(nodes["abcdef0123"], 300);
++        assert_eq!(nodes["1234567890"], 50);
++    }
++
++    #[test]
++    fn cache_file_lives_next_to_config() {
++        assert_eq!(
++            last_seen_path_for_config("/etc/ztvrui/config.json"),
++            PathBuf::from("/etc/ztvrui/last_seen.json")
++        );
++        assert_eq!(
++            last_seen_path_for_config("config.json"),
++            PathBuf::from("last_seen.json")
++        );
++    }
++
++    #[tokio::test]
++    async fn persists_and_reloads_cache_and_reports_status() {
++        let path = temp_path("roundtrip");
++        let now = now_ms();
++        let service = test_service(path.clone());
++        {
++            let mut inner = service.inner.write().await;
++            merge_observations(
++                &mut inner.nodes,
++                vec![
++                    ("abcdef0123".to_string(), now - 1_000),
++                    ("1234567890".to_string(), now - ONLINE_THRESHOLD_MS - 1),
++                ],
++            );
++            inner.dirty = true;
++        }
++        service.persist(true).await;
++
++        let reloaded = test_service(path.clone());
++        let ids = vec![
++            "ABCDEF0123".to_string(),
++            "1234567890".to_string(),
++            "ffffffffff".to_string(),
++        ];
++        let result = reloaded.lookup(&ids, now).await;
++        assert_eq!(
++            result["abcdef0123"],
++            MemberLastSeen {
++                last_seen: Some(now - 1_000),
++                online: true
++            }
++        );
++        assert_eq!(
++            result["1234567890"],
++            MemberLastSeen {
++                last_seen: Some(now - ONLINE_THRESHOLD_MS - 1),
++                online: false
++            }
++        );
++        assert_eq!(
++            result["ffffffffff"],
++            MemberLastSeen {
++                last_seen: None,
++                online: false
++            }
++        );
++
++        let _ = std::fs::remove_file(path);
++    }
++
++    #[test]
++    fn malformed_cache_file_is_ignored() {
++        let path = temp_path("malformed");
++        std::fs::write(&path, "{not json").unwrap();
++        assert!(load_file(&path).is_empty());
++        let _ = std::fs::remove_file(path);
++    }
++}
+diff --git a/backend/src/services/mod.rs b/backend/src/services/mod.rs
+index b1c8213cab0fa68d4fb380ea30cc8086a0584a6a..d4ac7c12eb1663e3092f4616bdf43a82fe97617f 100644
+--- a/backend/src/services/mod.rs
++++ b/backend/src/services/mod.rs
+@@ -1,10 +1,12 @@
+ pub mod auth;
+ pub mod config;
+ pub mod ip_ban;
++pub mod last_seen;
+ pub mod network_deletion;
+ pub mod zerotier;
+ 
+ pub use auth::AuthService;
+ pub use config::ConfigService;
+ pub use ip_ban::IpBanService;
++pub use last_seen::LastSeenService;
+ pub use zerotier::ZeroTierService;
+diff --git a/backend/src/services/zerotier.rs b/backend/src/services/zerotier.rs
+index f68d371832b4e12f0c6fa2c7a8174df516a5e897..6893b33bd39816e4e0a313c12565dcf95245c8d1 100644
+--- a/backend/src/services/zerotier.rs
++++ b/backend/src/services/zerotier.rs
+@@ -98,6 +98,25 @@ impl ZeroTierService {
+             .await
+             .map_err(|e| AppError::ZeroTierError(format!("Failed to forward request: {}", e)))
+     }
++
++    pub async fn get_json(&self, endpoint: &str) -> Result<serde_json::Value> {
++        let response = self
++            .forward_request(endpoint, None, Method::GET, None, Bytes::new())
++            .await?;
++        let status = response.status();
++        if !status.is_success() {
++            return Err(AppError::ZeroTierError(format!(
++                "GET {} returned {}",
++                endpoint, status
++            )));
++        }
++        let body = response
++            .bytes()
++            .await
++            .map_err(|e| AppError::ZeroTierError(format!("Failed to read response: {}", e)))?;
++        serde_json::from_slice(&body)
++            .map_err(|e| AppError::ZeroTierError(format!("Invalid JSON from {}: {}", endpoint, e)))
++    }
+ }
+ 
+ #[cfg(test)]
+diff --git a/backend/src/state.rs b/backend/src/state.rs
+index 72704ec7844624653f175aaae72367d4b9891570..e1ff046bef0184f671b29e47fb4424c0e6f4b10f 100644
+--- a/backend/src/state.rs
++++ b/backend/src/state.rs
+@@ -1,4 +1,5 @@
+-use crate::services::{AuthService, ConfigService, IpBanService, ZeroTierService};
++use crate::services::last_seen::last_seen_path_for_config;
++use crate::services::{AuthService, ConfigService, IpBanService, LastSeenService, ZeroTierService};
+ use crate::utils::extract_real_ip;
+ use axum::http::HeaderMap;
+ use std::net::{IpAddr, SocketAddr};
+@@ -9,6 +10,7 @@ pub struct AppState {
+     pub auth: AuthService,
+     pub zerotier: ZeroTierService,
+     pub ip_ban: IpBanService,
++    pub last_seen: LastSeenService,
+ }
+ 
+ impl AppState {
+@@ -26,12 +28,17 @@ impl AppState {
+             &app_config.info.password,
+         );
+         let zerotier = ZeroTierService::new(app_config.zerotier.clone());
++        let last_seen = LastSeenService::new(
++            zerotier.clone(),
++            last_seen_path_for_config(config.config_path()),
++        );
+ 
+         Self {
+             config,
+             auth,
+             zerotier,
+             ip_ban: IpBanService::new(),
++            last_seen,
+         }
+     }
+ 
