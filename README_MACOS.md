@@ -204,7 +204,7 @@ open http://127.0.0.1:7000
 ### 4.2 方式一：LaunchAgent（登录后自启）
 
 ```bash
-LABEL=com.github.moosetk.ztvrui
+LABEL=com.moose.ztvrui
 PLIST=~/Library/LaunchAgents/$LABEL.plist
 mkdir -p ~/Library/LaunchAgents ~/Library/Logs
 
@@ -248,7 +248,7 @@ launchctl print gui/$(id -u)/$LABEL | grep -E "state|pid"
 ### 4.3 方式二：LaunchDaemon（开机即自启，无需登录）
 
 ```bash
-LABEL=com.github.moosetk.ztvrui
+LABEL=com.moose.ztvrui
 PLIST=/Library/LaunchDaemons/$LABEL.plist
 
 sudo tee "$PLIST" >/dev/null <<EOF
@@ -307,7 +307,7 @@ sudo /usr/libexec/ApplicationFirewall/socketfilterfw --unblockapp /usr/local/bin
 先设置变量（与上文一致）：
 
 ```bash
-LABEL=com.github.moosetk.ztvrui
+LABEL=com.moose.ztvrui
 ```
 
 | 操作 | LaunchAgent | LaunchDaemon |
@@ -327,7 +327,7 @@ curl -fLO https://github.com/moosetk/ztvrui/releases/latest/download/ztvrui-maco
 shasum -a 256 -c ztvrui-macos-arm64.tar.gz.sha256 && tar -xzf ztvrui-macos-arm64.tar.gz
 sudo install -m 755 ztvrui-macos-arm64/ztvrui /usr/local/bin/ztvrui
 sudo xattr -d com.apple.quarantine /usr/local/bin/ztvrui 2>/dev/null || true
-sudo launchctl kickstart -k system/com.github.moosetk.ztvrui
+sudo launchctl kickstart -k system/com.moose.ztvrui
 ```
 
 服务收到停止信号（`kickstart -k` / `bootout` 发送的 SIGTERM）时会先把 Last Seen 缓存写盘再退出。
@@ -335,7 +335,7 @@ sudo launchctl kickstart -k system/com.github.moosetk.ztvrui
 彻底卸载：
 
 ```bash
-LABEL=com.github.moosetk.ztvrui
+LABEL=com.moose.ztvrui
 launchctl bootout gui/$(id -u)/$LABEL 2>/dev/null; rm -f ~/Library/LaunchAgents/$LABEL.plist
 sudo launchctl bootout system/$LABEL 2>/dev/null; sudo rm -f /Library/LaunchDaemons/$LABEL.plist
 sudo rm -f /usr/local/bin/ztvrui

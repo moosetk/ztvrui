@@ -33,8 +33,8 @@
 - `ci.yml`、`build.yaml` 是上游文件，本 fork 只把 artifact 保留期改为 1 天；上游改到同一处时需要手动解决冲突。
 - 上游 `build.yaml` 由 `v*` tag 触发，会匹配本 fork 的 `v*-macos-arm64` tag。`GITHUB_TOKEN` 创建的 tag 不会触发它，但手动建 tag 会。因此在本 fork 中应保持该工作流为禁用状态（Actions 页面或 `gh workflow disable build.yaml`）。
 
-## 待办（agent-guide 审计后未处理，等用户决定）
+## Web UI 决策（按 modern-web-guidance）
 
-- launchd 标签 `com.github.moosetk.ztvrui` 可改为 `com.moose.ztvrui`（见 `README_MACOS.md`）。
-- “最后在线”排序按钮按 modern-web-guidance `sortable-table` 指南调整：只在排序列上设置 `aria-sort`、按钮加 `aria-description`、排序后用 `role="status"` 播报、首次点击升序、图标 `aria-hidden`、24px 点击区域和焦点框。
-- 悬停提示目前是 `title`，加上可聚焦的 `<time>` 并在键盘聚焦时行内显示精确时间；完整方案（`popover="hint"` + `interestfor`）需引入 `interestfor` polyfill，用户暂未选择。
+- “最后在线”排序遵循 `sortable-table` 指南：`<th scope="col">` 内放按钮，只在排序列上设置 `aria-sort`，按钮带 `aria-description`，首次点击升序、之后升降切换，排序后由 `role="status"` 播报，图标由 `th[aria-sort]` 驱动并 `aria-hidden`。按钮用 `@click` 而非 invoker commands（`commandfor`，尚未达 Baseline Widely available），即指南给出的降级方案。
+- 精确时间：用可聚焦的 `<time datetime>` 承载，键盘聚焦时行内显示，读屏始终可读，鼠标悬停用 `title`。完整的 `popover="hint"` + `interestfor` 方案需引入 `interestfor` polyfill，用户选择暂不引入。
+- launchd 标签为 `com.moose.ztvrui`。
