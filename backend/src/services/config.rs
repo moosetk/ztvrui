@@ -43,6 +43,10 @@ impl ConfigService {
         })
     }
 
+    pub fn config_path(&self) -> &str {
+        &self.config_path
+    }
+
     pub fn get_config(&self) -> Arc<AppConfig> {
         self.config.load_full()
     }
