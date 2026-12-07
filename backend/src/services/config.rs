@@ -1,5 +1,6 @@
 use crate::error::{AppError, Result};
 use crate::models::AppConfig;
+use crate::platform::resolve_auth_token;
 use crate::utils::constant_time_eq;
 use arc_swap::ArcSwap;
 use bcrypt::{hash, verify, DEFAULT_COST};
@@ -17,6 +18,8 @@ pub struct ConfigService {
     config: Arc<ArcSwap<AppConfig>>,
     config_path: String,
     write_lock: Arc<Mutex<()>>,
+    /// The auth token was loaded from a file and must not be written back to config.json.
+    auth_token_from_file: bool,
 }
 
 impl ConfigService {
@@ -24,8 +27,11 @@ impl ConfigService {
         let config_content = std::fs::read_to_string(&config_path)
             .map_err(|e| AppError::ConfigError(format!("Failed to read config file: {}", e)))?;
 
-        let config: AppConfig = serde_json::from_str(&config_content)
+        let mut config: AppConfig = serde_json::from_str(&config_content)
             .map_err(|e| AppError::ConfigError(format!("Failed to parse config file: {}", e)))?;
+
+        let (auth_token, auth_token_from_file) = resolve_auth_token(&config.zerotier)?;
+        config.zerotier.auth_token = auth_token;
 
         validate_config(&config)?;
 
@@ -33,6 +39,7 @@ impl ConfigService {
             config: Arc::new(ArcSwap::new(Arc::new(config))),
             config_path,
             write_lock: Arc::new(Mutex::new(())),
+            auth_token_from_file,
         })
     }
 
@@ -126,7 +133,13 @@ impl ConfigService {
         config.info.username = username.to_string();
         config.info.password = new_password_hash.clone();
 
-        let config_json = serde_json::to_string_pretty(&config)?;
+        let config_json = if self.auth_token_from_file {
+            let mut on_disk = config.clone();
+            on_disk.zerotier.auth_token = String::new();
+            serde_json::to_string_pretty(&on_disk)?
+        } else {
+            serde_json::to_string_pretty(&config)?
+        };
         let config_path = self.config_path.clone();
 
         tokio::task::spawn_blocking(move || write_config_atomically(&config_path, &config_json))
@@ -236,6 +249,7 @@ mod tests {
             jwt_secret: None,
             zerotier: ZeroTierConfig {
                 auth_token: "zt-token-abc".to_string(),
+                auth_token_file: None,
                 address: "http://127.0.0.1:9993".to_string(),
             },
         };
