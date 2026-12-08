@@ -3,7 +3,7 @@
 本仓库是 [TnZzZHlp/ztvrui](https://github.com/TnZzZHlp/ztvrui) 的 Fork，在上游基础上增加了：
 
 - **macOS ARM 原生构建**：`aarch64-apple-darwin` 单二进制，前端已内嵌，无需数据库；
-- **Last Seen（最后在线）**：网络成员页显示每个节点的在线状态 / 最后在线时间，仿 ZeroTier Central；
+- **Last Seen（最后在线）与物理 IP**：网络成员页显示每个节点的在线状态 / 最后在线时间和物理 IP，仿 ZeroTier Central；
 - **自动发现 authtoken**：`zerotier.auth_token` 可留空，自动读取 macOS 默认的 `authtoken.secret`；
 - **每日自动同步上游并发布 macOS ARM Release**（见[第 6 节](#6-上游同步与补丁维护)）。
 
@@ -359,7 +359,8 @@ sudo zerotier-cli peers                   # 能看到其他成员节点及其 LE
 
 - **数据来源**：后台每 30 秒调用本机 `GET http://127.0.0.1:9993/peer`，取每个节点 `paths[].lastReceive`（毫秒时间戳）中的最大值作为最近活跃时间；成员列表来自 `GET /controller/network/<网络ID>/member`。控制器宿主机自身恒为在线。
 - **在线判定**：最近 3 分钟内收到过该节点的数据包 → 绿点「在线 / Online」；否则显示相对时间（如「5 分钟前」），鼠标悬停显示精确本地时间；无任何记录 → 「从未 / Never」。
-- **持久化**：节点离线一段时间后会从 `/peer` 中消失，因此最近时间会缓存在内存，并写入与 `config.json` 同目录的 **`last_seen.json`**（最多每分钟写一次，服务停止时立即写入），重启后仍能显示离线节点的最后在线时间。删除该文件即可清空历史。
+- **物理 IP**：取自同一份 `/peer` 数据中该节点路径的 `address`（去掉端口），优先用 ZeroTier 标记为 `preferred` 的路径，否则用最近收到数据的路径。节点离线时显示最后已知地址（灰色）；只经由中继（relay）通信、或控制器宿主机自身时显示「-」。点击可复制，搜索框也能按物理 IP 过滤。
+- **持久化**：节点离线一段时间后会从 `/peer` 中消失，因此最近时间和物理 IP 会缓存在内存，并写入与 `config.json` 同目录的 **`last_seen.json`**（最多每分钟写一次，服务停止时立即写入），重启后仍能显示离线节点的最后在线时间和最后已知地址。删除该文件即可清空历史。
 - **接口**：`GET /api/network/<网络ID>/last-seen`（WebUI 登录令牌或 `X-API-Key`），ZeroTier 不可达或网络不存在时返回空结果，不会报错：
 
   ```bash

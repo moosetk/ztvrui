@@ -1,7 +1,7 @@
 From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: moosetk <moosetk@users.noreply.github.com>
 Date: Tue, 8 Dec 2026 05:09:59 +0800
-Subject: [PATCH 4/5] fix(frontend): make last seen time reachable by keyboard
+Subject: [PATCH 4/6] fix(frontend): make last seen time reachable by keyboard
  and screen readers
 
 Wrap the value in a focusable <time datetime> and reveal the exact local time inline on keyboard focus; screen readers always get it. Hide the online dot from assistive technology.

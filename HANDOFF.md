@@ -13,8 +13,8 @@
 | 部分 | 位置 |
 | --- | --- |
 | 平台默认 ZeroTier 目录与 authtoken 发现 | `backend/src/platform.rs`，`ZeroTierConfig.auth_token_file` |
-| 最后在线：轮询 `/peer` 的 `paths[].lastReceive`，内存缓存并持久化到 `config.json` 同目录的 `last_seen.json` | `backend/src/services/last_seen.rs`，`GET /api/network/{id}/last-seen` |
-| 成员表“最后在线”列 | `frontend/src/components/NetworkDetail/NetworkMembers.vue`，`frontend/src/utils/timeFormat.ts` |
+| 最后在线与物理 IP：轮询 `/peer` 的 `paths[].lastReceive` 和 `paths[].address`（优先 `preferred` 路径），内存缓存并持久化到 `config.json` 同目录的 `last_seen.json`（`physical_ips` 为可选字段，旧文件可读） | `backend/src/services/last_seen.rs`，`GET /api/network/{id}/last-seen` |
+| 成员表“物理 IP”“最后在线”列 | `frontend/src/components/NetworkDetail/NetworkMembers.vue`，`frontend/src/utils/timeFormat.ts` |
 | 补丁导出/应用、macOS 构建 | `scripts/export-patches.sh`、`scripts/apply-patches.sh`、`scripts/build-macos-arm.sh` |
 | 每日同步与发版 | `.github/workflows/sync-and-release-macos-arm.yml` |
 
