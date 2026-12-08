@@ -5,7 +5,7 @@
 ## 当前状态
 
 - 上游 `v0.3.7` 已吸收本 fork 早期的“最后在线”和 authtoken 自动发现。合并上游时 `backend/`、`frontend/` 采用了上游版本，fork 改动在合并后重新提交。
-- 补丁基线：`patches/BASE`（上游 `v0.3.7`），`patches/` 下 2 个补丁（无障碍、物理 IP）可在该基线上干净应用。`patches/SINCE` 记录该合并提交，导出脚本只重放它之后的 fork 提交。
+- 补丁基线：`patches/BASE`（上游 `v0.3.7`），`patches/` 下 4 个补丁（无障碍、物理 IP、ZeroTier 并发限制、手动刷新成员）可在该基线上干净应用。`patches/SINCE` 记录该合并提交，导出脚本只重放它之后的 fork 提交。
 - 用户文档：[`README_MACOS.md`](./README_MACOS.md)（中文，含下载、构建、launchd 部署）。
 
 ## 改动范围
@@ -14,6 +14,8 @@
 | --- | --- |
 | 物理 IP：取 `/peer` 中 `paths[].address`（优先 `preferred` 路径，否则最近收到数据的路径），保留最后已知值并持久化到 `last_seen.json` 的可选字段 `physical_ips`，接口字段为 `physicalIp` | `backend/src/services/last_seen.rs` |
 | 成员表“物理 IP”列、最后在线的无障碍改进 | `frontend/src/components/NetworkDetail/NetworkMembers.vue` |
+| 限制同时发往 ZeroTier 的请求为 4 个，连接被拒时重试：ZeroTier 本地接口同时新建约 8 个以上连接就会 reset，曾导致成员随机 502、列表数量跳动 | `backend/src/services/zerotier.rs` |
+| 成员页不自动刷新（用户要求），只用顶栏的刷新按钮（同时刷新成员）；单个成员请求失败时沿用上次数据 | `NetworkMembers.vue`、`frontend/src/views/NetworkDetailView.vue` |
 | 补丁导出/应用、macOS 构建 | `scripts/export-patches.sh`、`scripts/apply-patches.sh`、`scripts/build-macos-arm.sh` |
 | 每日同步与发版 | `.github/workflows/sync-and-release-macos-arm.yml` |
 
