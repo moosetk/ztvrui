@@ -1,10 +1,95 @@
+use std::env;
+use std::ffi::OsStr;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
 use crate::error::{AppError, Result};
 use crate::models::ZeroTierConfig;
 
-/// Default ZeroTier One home directory for the current platform.
-pub fn zerotier_home_dir() -> PathBuf {
+const CONFIG_FILE: &str = "ztvrui/config.json";
+
+fn config_paths(
+    xdg_config_home: Option<&OsStr>,
+    home: Option<&OsStr>,
+    xdg_config_dirs: Option<&OsStr>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(dir) = xdg_config_home.map(Path::new).filter(|p| p.is_absolute()) {
+        paths.push(dir.join(CONFIG_FILE));
+    } else if let Some(dir) = home.filter(|p| !p.is_empty()) {
+        paths.push(Path::new(dir).join(".config").join(CONFIG_FILE));
+    }
+
+    let dirs = xdg_config_dirs
+        .filter(|dirs| !dirs.is_empty())
+        .unwrap_or_else(|| OsStr::new("/etc/xdg"));
+    #[cfg(not(windows))]
+    let system_dirs = env::split_paths(dirs);
+    #[cfg(windows)]
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    #[cfg(windows)]
+    let wide_dirs: Vec<_> = dirs.encode_wide().collect();
+    #[cfg(windows)]
+    let system_dirs = wide_dirs
+        .split(|&unit| unit == u16::from(b':'))
+        .map(|dir| PathBuf::from(std::ffi::OsString::from_wide(dir)));
+    paths.extend(
+        system_dirs
+            .filter(|p| p.is_absolute())
+            .map(|p| p.join(CONFIG_FILE)),
+    );
+    #[cfg(unix)]
+    {
+        let system_fallback = PathBuf::from("/etc").join(CONFIG_FILE);
+        if !paths.contains(&system_fallback) {
+            paths.push(system_fallback);
+        }
+    }
+    paths
+}
+
+fn default_config_paths() -> Vec<PathBuf> {
+    config_paths(
+        env::var_os("XDG_CONFIG_HOME").as_deref(),
+        env::var_os("HOME").as_deref(),
+        env::var_os("XDG_CONFIG_DIRS").as_deref(),
+    )
+}
+
+pub fn resolve_config_path(explicit: Option<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = explicit {
+        return if path.is_file() {
+            Ok(path)
+        } else {
+            Err(AppError::ConfigError(format!(
+                "Specified config file was not found: {}",
+                path.display()
+            )))
+        };
+    }
+    find_config_file(default_config_paths())
+}
+
+fn find_config_file(paths: Vec<PathBuf>) -> Result<PathBuf> {
+    if let Some(path) = paths.iter().find(|path| path.is_file()) {
+        return Ok(path.clone());
+    }
+
+    let searched = if paths.is_empty() {
+        "no valid XDG paths".to_string()
+    } else {
+        paths
+            .iter()
+            .map(|path| path.display().to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    Err(AppError::ConfigError(format!(
+        "No config file found (searched: {searched}). Create a config file in an XDG location or pass --config <PATH>."
+    )))
+}
+
+fn zerotier_home_dir() -> PathBuf {
     if cfg!(target_os = "macos") {
         PathBuf::from("/Library/Application Support/ZeroTier/One")
     } else if cfg!(target_os = "windows") {
@@ -16,9 +101,7 @@ pub fn zerotier_home_dir() -> PathBuf {
     }
 }
 
-/// Candidate authtoken locations in the same order `zerotier-cli` checks them:
-/// the per-user copy first, then the system-wide secret.
-pub fn default_auth_token_paths() -> Vec<PathBuf> {
+fn default_auth_token_paths() -> Vec<PathBuf> {
     let mut paths = Vec::new();
     if let Some(home) = std::env::var_os("HOME").filter(|h| !h.is_empty()) {
         let home = PathBuf::from(home);
@@ -36,9 +119,6 @@ fn read_token_file(path: &Path) -> std::io::Result<String> {
     std::fs::read_to_string(path).map(|s| s.trim().to_string())
 }
 
-/// Resolve the ZeroTier API token: an inline `auth_token` wins, then
-/// `auth_token_file`, then the platform default locations.
-/// Returns the token and whether it was loaded from a file.
 pub fn resolve_auth_token(config: &ZeroTierConfig) -> Result<(String, bool)> {
     let inline = config.auth_token.trim();
     if !inline.is_empty() {
@@ -68,11 +148,19 @@ pub fn resolve_auth_token(config: &ZeroTierConfig) -> Result<(String, bool)> {
 
     let candidates = default_auth_token_paths();
     for path in &candidates {
-        if let Ok(token) = read_token_file(path) {
-            if !token.is_empty() {
+        match read_token_file(path) {
+            Ok(token) if !token.is_empty() => {
                 tracing::info!("Loaded ZeroTier auth token from {}", path.display());
                 return Ok((token, true));
             }
+            Err(e) if e.kind() != ErrorKind::NotFound => {
+                tracing::debug!(
+                    "Failed to read ZeroTier auth token from {}: {}",
+                    path.display(),
+                    e
+                );
+            }
+            _ => {}
         }
     }
 
@@ -90,6 +178,110 @@ pub fn resolve_auth_token(config: &ZeroTierConfig) -> Result<(String, bool)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xdg_config_home_replaces_home_config() {
+        let base = env::temp_dir();
+        let xdg_home = base.join("xdg-home");
+        let home = base.join("home");
+        let mut expected = vec![xdg_home.join(CONFIG_FILE)];
+        #[cfg(unix)]
+        expected.push(PathBuf::from("/etc/ztvrui/config.json"));
+        assert_eq!(
+            config_paths(
+                Some(xdg_home.as_os_str()),
+                Some(home.as_os_str()),
+                Some(OsStr::new("relative"))
+            ),
+            expected
+        );
+    }
+
+    #[test]
+    fn falls_back_to_home_config() {
+        let home = env::temp_dir();
+        for xdg_home in [None, Some(OsStr::new("")), Some(OsStr::new("relative"))] {
+            let paths = config_paths(xdg_home, Some(home.as_os_str()), None);
+            assert_eq!(paths[0], home.join(".config").join(CONFIG_FILE));
+        }
+    }
+
+    #[test]
+    fn xdg_config_dirs_keeps_only_absolute_paths_in_order() {
+        #[cfg(not(windows))]
+        let base = Path::new("/etc");
+        #[cfg(windows)]
+        let base = Path::new(r"\\server\share");
+        let first = base.join("first");
+        let second = base.join("second");
+        let dirs = format!("{}::relative:{}", first.display(), second.display());
+        let mut expected = vec![first.join(CONFIG_FILE), second.join(CONFIG_FILE)];
+        #[cfg(unix)]
+        expected.push(PathBuf::from("/etc/ztvrui/config.json"));
+        assert_eq!(
+            config_paths(None, Some(OsStr::new("")), Some(OsStr::new(&dirs))),
+            expected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unset_or_empty_xdg_config_dirs_uses_etc_xdg_then_etc_ztvrui() {
+        for dirs in [None, Some(OsStr::new(""))] {
+            assert_eq!(
+                config_paths(None, None, dirs),
+                [
+                    PathBuf::from("/etc/xdg/ztvrui/config.json"),
+                    PathBuf::from("/etc/ztvrui/config.json"),
+                ]
+            );
+        }
+    }
+
+    #[test]
+    fn uses_explicit_file_and_rejects_non_files() {
+        let path = PathBuf::from(file!());
+        assert_eq!(resolve_config_path(Some(path.clone())).unwrap(), path);
+
+        let directory = env::temp_dir();
+        for path in [&directory, &path.join("missing-config.json")] {
+            assert!(matches!(
+                resolve_config_path(Some(path.clone())),
+                Err(AppError::ConfigError(message))
+                    if message.contains("Specified config file was not found")
+                        && message.contains(&path.display().to_string())
+            ));
+        }
+    }
+
+    #[test]
+    fn selects_first_existing_file() {
+        let first = PathBuf::from(file!());
+        let second = PathBuf::from("Cargo.toml");
+        assert_eq!(
+            find_config_file(vec![env::temp_dir(), first.clone(), second]).unwrap(),
+            first
+        );
+    }
+
+    #[test]
+    fn missing_config_lists_paths_and_override_hint() {
+        let paths = config_paths(
+            Some(OsStr::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/Cargo.toml"
+            ))),
+            None,
+            Some(OsStr::new("relative")),
+        );
+        assert!(matches!(
+            find_config_file(paths.clone()),
+            Err(AppError::ConfigError(message))
+                if message.contains(&paths[0].display().to_string())
+                    && message.contains("Create a config file")
+                    && message.contains("--config <PATH>")
+        ));
+    }
 
     fn zt_config(token: &str, file: Option<String>) -> ZeroTierConfig {
         ZeroTierConfig {

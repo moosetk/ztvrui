@@ -3,7 +3,7 @@ import apiClient from '@/utils/axios'
 
 export async function getNetworkLastSeen(networkId: string): Promise<NetworkLastSeenResponse> {
   const { data } = await apiClient.get<NetworkLastSeenResponse>(
-    `/api/network/${networkId}/last-seen`,
+    `/api/network/${encodeURIComponent(networkId)}/last-seen`,
   )
   return data
 }

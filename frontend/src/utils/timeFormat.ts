@@ -1,6 +1,5 @@
 const pad = (value: number) => String(value).padStart(2, '0')
 
-/** Local time as `YYYY-MM-DD HH:mm:ss`. */
 export function formatAbsoluteTime(timestamp: number): string {
   const date = new Date(timestamp)
   return (
@@ -18,10 +17,16 @@ const RELATIVE_UNITS: [Intl.RelativeTimeFormatUnit, number][] = [
   ['minute', 60 * 1000],
 ]
 
-/** Human readable "time ago", e.g. `5 minutes ago` / `5 分钟前`. */
+const relativeFormatters = new Map<string, Intl.RelativeTimeFormat>()
+
 export function formatRelativeTime(timestamp: number, now: number, locale: string): string {
   const elapsed = Math.max(0, now - timestamp)
-  const formatter = new Intl.RelativeTimeFormat(locale, { numeric: 'always' })
+  const normalizedLocale = locale.replace(/_/g, '-')
+  let formatter = relativeFormatters.get(normalizedLocale)
+  if (!formatter) {
+    formatter = new Intl.RelativeTimeFormat(normalizedLocale, { numeric: 'always' })
+    relativeFormatters.set(normalizedLocale, formatter)
+  }
   for (const [unit, size] of RELATIVE_UNITS) {
     if (elapsed >= size) {
       return formatter.format(-Math.floor(elapsed / size), unit)

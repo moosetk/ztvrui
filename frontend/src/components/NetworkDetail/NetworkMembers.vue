@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 import { useRoute } from 'vue-router'
 import { useI18n } from 'vue-i18n'
 import {
@@ -24,7 +24,7 @@ import type {
   ControllerNetworkMemberInfo,
   ControllerNetworkMemberSettings,
 } from '@/types/zerotier/controller'
-import type { MemberLastSeen } from '@/types/manage'
+import type { NetworkLastSeenResponse } from '@/types/manage'
 import { getErrorMessage, showSnackBar } from '@/utils/showSnackBar'
 import { copyToClipboard } from '@/utils/copyToClipboard'
 import { eventBus } from '@/utils/eventBus'
@@ -34,7 +34,14 @@ import AddMemberDialog from './member/AddMemberDialog.vue'
 import ModifyMemberIPDialog from './member/ModifyMemberIPDialog.vue'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from '@/components/ui/table'
+import {
+  Table,
+  TableBody,
+  TableCell,
+  TableHead,
+  TableHeader,
+  TableRow,
+} from '@/components/ui/table'
 import { Switch } from '@/components/ui/switch'
 
 type StatusFilter = 'all' | 'authorized' | 'unauthorized'
@@ -44,8 +51,6 @@ interface LastSeenView {
   state: 'online' | 'offline' | 'never'
   label: string
   title: string
-  datetime?: string
-  physicalIp?: string
 }
 
 const route = useRoute()
@@ -55,7 +60,9 @@ const members = ref<ControllerNetworkMemberInfo[]>([])
 const savedNames = new Map<string, string>()
 const editingMemberId = ref<string | null>(null)
 const loading = ref(false)
-const isFetching = ref(false)
+const memberRequest = shallowRef<symbol>()
+const isFetching = computed(() => memberRequest.value !== undefined)
+let lastSeenRequest: symbol | undefined
 let pollTimer: number | undefined
 
 const searchKeyword = ref('')
@@ -75,93 +82,75 @@ const filteredMembers = computed(() => {
     return (
       (member.name || '').toLowerCase().includes(keyword) ||
       member.id.toLowerCase().includes(keyword) ||
-      (member.ipAssignments ?? []).some((ip) => ip.toLowerCase().includes(keyword)) ||
-      (lastSeenViews.value[member.id]?.physicalIp ?? '').includes(keyword)
+      (member.ipAssignments ?? []).some((ip) => ip.toLowerCase().includes(keyword))
     )
   })
 })
 
-const lastSeenById = ref<Record<string, MemberLastSeen>>({})
-const serverNow = ref(Date.now())
+const lastSeen = shallowRef<NetworkLastSeenResponse>()
 const lastSeenSort = ref<LastSeenSort>('none')
 
 const lastSeenViews = computed(() => {
   const views: Record<string, LastSeenView> = {}
-  for (const member of members.value) {
-    const info = lastSeenById.value[member.id.toLowerCase()]
-    const title = info?.lastSeen ? formatAbsoluteTime(info.lastSeen) : t('network.member.neverHint')
-    const datetime = info?.lastSeen ? new Date(info.lastSeen).toISOString() : undefined
-    const physicalIp = info?.physicalIp ?? undefined
-    if (info?.online) {
+  const snapshot = lastSeen.value
+  for (const member of filteredMembers.value) {
+    const info = snapshot?.members[member.id.toLowerCase()]
+    if (!snapshot || !info || info.lastSeen === null) {
       views[member.id] = {
-        state: 'online',
-        label: t('network.member.online'),
-        title,
-        datetime,
-        physicalIp,
-      }
-    } else if (info?.lastSeen) {
-      views[member.id] = {
-        state: 'offline',
-        label: formatRelativeTime(info.lastSeen, serverNow.value, locale.value),
-        title,
-        datetime,
-        physicalIp,
+        state: 'never',
+        label: t('network.member.never'),
+        title: t('network.member.neverHint'),
       }
     } else {
-      views[member.id] = { state: 'never', label: t('network.member.never'), title, physicalIp }
+      views[member.id] = {
+        state: info.online ? 'online' : 'offline',
+        label: info.online
+          ? t('network.member.online')
+          : formatRelativeTime(info.lastSeen, snapshot.now, locale.value),
+        title: formatAbsoluteTime(info.lastSeen),
+      }
     }
   }
   return views
 })
 
-const lastSeenSortValue = (memberId: string): number | null => {
-  const info = lastSeenById.value[memberId.toLowerCase()]
-  if (info?.online) return Number.MAX_SAFE_INTEGER
-  return info?.lastSeen ?? null
-}
-
 const sortedMembers = computed(() => {
   if (lastSeenSort.value === 'none') return filteredMembers.value
   const direction = lastSeenSort.value === 'desc' ? -1 : 1
+  const byId = lastSeen.value?.members
   return [...filteredMembers.value].sort((a, b) => {
-    const va = lastSeenSortValue(a.id)
-    const vb = lastSeenSortValue(b.id)
-    // Members never seen always go last, regardless of direction.
+    const va = byId?.[a.id.toLowerCase()]?.lastSeen ?? null
+    const vb = byId?.[b.id.toLowerCase()]?.lastSeen ?? null
     if (va === null || vb === null) return va === vb ? 0 : va === null ? 1 : -1
     return (va - vb) * direction
   })
 })
 
-const sortStatus = ref('')
-
 const toggleLastSeenSort = () => {
-  lastSeenSort.value = lastSeenSort.value === 'asc' ? 'desc' : 'asc'
-  sortStatus.value = t(
-    lastSeenSort.value === 'asc'
-      ? 'network.member.sortedByLastSeenAsc'
-      : 'network.member.sortedByLastSeenDesc',
-    { count: sortedMembers.value.length },
-  )
+  const next: Record<LastSeenSort, LastSeenSort> = { none: 'desc', desc: 'asc', asc: 'none' }
+  lastSeenSort.value = next[lastSeenSort.value]
 }
 
-// Only the sorted column carries aria-sort; "none" is never set.
 const lastSeenAriaSort = computed(() =>
   lastSeenSort.value === 'desc'
     ? 'descending'
     : lastSeenSort.value === 'asc'
       ? 'ascending'
-      : undefined,
+      : 'none',
 )
 
 const fetchLastSeen = async (networkId: string) => {
+  if (lastSeenRequest) return
+  const request = Symbol()
+  lastSeenRequest = request
   try {
     const data = await getNetworkLastSeen(networkId)
-    lastSeenById.value = data.members
-    serverNow.value = data.now
+    if (route.params.networkId !== networkId || lastSeenRequest !== request) return
+    lastSeen.value = data
   } catch (error) {
-    // Last seen is best-effort; keep the previous snapshot.
     console.debug('Failed to fetch last seen:', error)
+  } finally {
+    if (lastSeenRequest === request) lastSeenRequest = undefined
   }
 }
 
@@ -250,20 +239,24 @@ const handleDeleteMember = async (member: ControllerNetworkMemberInfo) => {
 }
 
 const fetchMembers = async (showErrors = false) => {
-  const networkId = route.params.networkId as string
-  if (!networkId || isFetching.value) return
+  const networkId = route.params.networkId
+  if (typeof networkId !== 'string' || !networkId) return
+  void fetchLastSeen(networkId)
+  if (isFetching.value) return
 
-  isFetching.value = true
+  const request = Symbol()
+  memberRequest.value = request
+  const isCurrent = () => memberRequest.value === request && route.params.networkId === networkId
   if (members.value.length === 0) {
     loading.value = true
   }
 
-  const lastSeenRequest = fetchLastSeen(networkId)
-
   try {
     const memberIdsObj = await listNetworkMemberIds(networkId)
+    if (!isCurrent()) return
     const ids = Object.keys(memberIdsObj)
     const results = await Promise.allSettled(ids.map((id) => getNetworkMemberById(networkId, id)))
+    if (!isCurrent()) return
 
     const draftById = new Map<string, string>()
     if (editingMemberId.value) {
@@ -294,13 +287,14 @@ const fetchMembers = async (showErrors = false) => {
     )
     members.value = nextMembers
   } catch (error) {
-    if (showErrors) {
+    if (showErrors && isCurrent()) {
       showSnackBar(`${t('network.member.error')}: ${getErrorMessage(error)}`, 'error')
     }
   } finally {
-    await lastSeenRequest
-    loading.value = false
-    isFetching.value = false
+    if (memberRequest.value === request) {
+      memberRequest.value = undefined
+      loading.value = false
+    }
   }
 }
 
@@ -310,13 +304,15 @@ const handleMemberChanged = () => {
 
 watch(
   () => route.params.networkId,
-  (newId, oldId) => {
-    if (newId && newId !== oldId) {
-      members.value = []
-      lastSeenById.value = {}
-      savedNames.clear()
-      void fetchMembers(true)
-    }
+  () => {
+    memberRequest.value = undefined
+    lastSeenRequest = undefined
+    loading.value = false
+    editingMemberId.value = null
+    members.value = []
+    lastSeen.value = undefined
+    savedNames.clear()
+    void fetchMembers(true)
   },
 )
 
@@ -331,6 +327,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  memberRequest.value = undefined
+  lastSeenRequest = undefined
   eventBus.removeEventListener('networkMemberChanged', handleMemberChanged)
   if (pollTimer !== undefined) {
     clearInterval(pollTimer)
@@ -342,7 +340,9 @@ onBeforeUnmount(() => {
   <div class="flex flex-col gap-4 p-2 sm:p-4">
     <div class="flex flex-wrap items-center justify-between gap-2">
       <div class="relative min-w-[220px] flex-1">
-        <Search class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+        <Search
+          class="pointer-events-none absolute top-1/2 left-3 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+        />
         <Input v-model="searchKeyword" :placeholder="t('common.search')" class="pl-9" />
       </div>
 
@@ -391,8 +391,6 @@ onBeforeUnmount(() => {
       </div>
     </div>
 
-    <div role="status" class="sr-only">{{ sortStatus }}</div>
-
     <div class="overflow-x-auto rounded-xl border bg-card shadow-xs">
       <Table>
         <TableHeader>
@@ -400,27 +398,21 @@ onBeforeUnmount(() => {
             <TableHead class="w-[200px]">{{ t('network.member.name') }}</TableHead>
             <TableHead>{{ t('network.member.id') }}</TableHead>
             <TableHead>{{ t('network.ip') }}</TableHead>
-            <TableHead>{{ t('network.member.physicalIp') }}</TableHead>
-            <TableHead scope="col" class="group/sort px-0" :aria-sort="lastSeenAriaSort">
+            <TableHead scope="col" :aria-sort="lastSeenAriaSort">
               <button
                 type="button"
-                class="flex h-full min-h-6 w-full items-center gap-1 rounded-sm px-2 hover:text-foreground focus-visible:outline-2 focus-visible:-outline-offset-2 focus-visible:outline-ring"
-                :aria-description="t('network.member.sortable')"
+                class="inline-flex items-center gap-1 hover:text-foreground"
+                :title="t('network.member.sortByLastSeen')"
                 @click="toggleLastSeenSort"
               >
                 {{ t('network.member.lastSeen') }}
+                <ArrowDown v-if="lastSeenSort === 'desc'" class="h-3.5 w-3.5" aria-hidden="true" />
                 <ArrowUp
+                  v-else-if="lastSeenSort === 'asc'"
+                  class="h-3.5 w-3.5"
                   aria-hidden="true"
-                  class="hidden h-3.5 w-3.5 group-aria-[sort=ascending]/sort:inline"
                 />
-                <ArrowDown
-                  aria-hidden="true"
-                  class="hidden h-3.5 w-3.5 group-aria-[sort=descending]/sort:inline"
-                />
-                <ArrowUpDown
-                  aria-hidden="true"
-                  class="h-3.5 w-3.5 opacity-50 group-[[aria-sort]]/sort:hidden"
-                />
+                <ArrowUpDown v-else class="h-3.5 w-3.5 opacity-50" aria-hidden="true" />
               </button>
             </TableHead>
             <TableHead class="text-center">{{ t('network.member.authorized') }}</TableHead>
@@ -431,17 +423,17 @@ onBeforeUnmount(() => {
         </TableHeader>
         <TableBody>
           <TableRow v-if="loading">
-            <TableCell :colspan="9" class="h-24 text-center text-muted-foreground">
+            <TableCell :colspan="8" class="h-24 text-center text-muted-foreground">
               {{ t('common.loading') }}
             </TableCell>
           </TableRow>
           <TableRow v-else-if="members.length === 0">
-            <TableCell :colspan="9" class="h-24 text-center text-muted-foreground">
+            <TableCell :colspan="8" class="h-24 text-center text-muted-foreground">
               {{ t('network.member.noMembers') }}
             </TableCell>
           </TableRow>
           <TableRow v-else-if="filteredMembers.length === 0">
-            <TableCell :colspan="9" class="h-24 text-center text-muted-foreground">
+            <TableCell :colspan="8" class="h-24 text-center text-muted-foreground">
               {{ t('common.noData') }}
             </TableCell>
           </TableRow>
@@ -492,59 +484,26 @@ onBeforeUnmount(() => {
               </div>
             </TableCell>
 
-            <TableCell class="whitespace-nowrap">
-              <Button
-                v-if="lastSeenViews[member.id]?.physicalIp"
-                type="button"
-                variant="ghost"
-                size="sm"
-                class="font-mono text-xs"
-                :class="{ 'text-muted-foreground': lastSeenViews[member.id]?.state !== 'online' }"
-                :title="
-                  lastSeenViews[member.id]?.state === 'online'
-                    ? undefined
-                    : t('network.member.physicalIpLastKnown')
-                "
-                @click="copyToClipboard(lastSeenViews[member.id]?.physicalIp ?? '')"
-              >
-                <span>{{ lastSeenViews[member.id]?.physicalIp }}</span>
-                <Copy class="h-3 w-3" aria-hidden="true" />
-              </Button>
-              <span v-else class="text-sm text-muted-foreground">-</span>
-            </TableCell>
-
             <TableCell class="whitespace-nowrap text-sm">
-              <component
-                :is="lastSeenViews[member.id]?.datetime ? 'time' : 'span'"
-                :datetime="lastSeenViews[member.id]?.datetime"
+              <span
+                v-if="lastSeenViews[member.id]?.state === 'online'"
+                class="inline-flex items-center gap-1.5 font-medium text-green-600 dark:text-green-500"
                 :title="lastSeenViews[member.id]?.title"
-                :tabindex="lastSeenViews[member.id] ? 0 : undefined"
-                class="group inline-flex items-center gap-1.5 rounded-sm focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
-                :class="
-                  lastSeenViews[member.id]?.state === 'online'
-                    ? 'font-medium text-green-600 dark:text-green-500'
-                    : 'text-muted-foreground'
-                "
               >
-                <span
-                  v-if="lastSeenViews[member.id]?.state === 'online'"
-                  class="h-2 w-2 rounded-full bg-green-500"
-                  aria-hidden="true"
-                />
+                <span class="h-2 w-2 rounded-full bg-green-500" aria-hidden="true" />
+                {{ lastSeenViews[member.id]?.label }}
+              </span>
+              <span v-else class="text-muted-foreground" :title="lastSeenViews[member.id]?.title">
                 {{ lastSeenViews[member.id]?.label ?? '-' }}
-                <span
-                  v-if="lastSeenViews[member.id]"
-                  class="sr-only font-normal text-muted-foreground group-focus-visible:not-sr-only"
-                >
-                  ({{ lastSeenViews[member.id]?.title }})
-                </span>
-              </component>
+              </span>
             </TableCell>
 
             <TableCell class="text-center">
               <Switch
                 :model-value="Boolean(member.authorized)"
-                @update:model-value="(checked: boolean) => updateMemberSetting(member, { authorized: checked })"
+                @update:model-value="
+                  (checked: boolean) => updateMemberSetting(member, { authorized: checked })
+                "
               />
             </TableCell>
 
