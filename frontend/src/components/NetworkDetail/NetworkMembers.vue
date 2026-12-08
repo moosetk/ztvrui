@@ -7,7 +7,6 @@ import {
   ArrowUp,
   ArrowUpDown,
   Copy,
-  RefreshCw,
   Search,
   Settings2,
   Trash2,
@@ -65,7 +64,6 @@ const loading = ref(false)
 const memberRequest = shallowRef<symbol>()
 const isFetching = computed(() => memberRequest.value !== undefined)
 let lastSeenRequest: symbol | undefined
-let pollTimer: number | undefined
 
 const searchKeyword = ref('')
 const statusFilter = ref<StatusFilter>('all')
@@ -280,20 +278,25 @@ const fetchMembers = async (showErrors = false) => {
       }
     }
 
+    const previousById = new Map(members.value.map((m) => [m.id, m]))
     const nextMembers: ControllerNetworkMemberInfo[] = []
-    for (const res of results) {
-      if (res.status === 'fulfilled' && res.value) {
-        const normalized: ControllerNetworkMemberInfo = {
-          ...res.value,
-          name: res.value.name ?? '',
-        }
-        savedNames.set(normalized.id, normalized.name)
-        const activeDraft = draftById.get(normalized.id)
-        if (activeDraft !== undefined) {
-          normalized.name = activeDraft
-        }
-        nextMembers.push(normalized)
+    for (const [index, res] of results.entries()) {
+      if (res.status !== 'fulfilled' || !res.value) {
+        // Keep showing a member whose detail request failed instead of dropping it.
+        const previous = previousById.get(ids[index]!)
+        if (previous) nextMembers.push(previous)
+        continue
       }
+      const normalized: ControllerNetworkMemberInfo = {
+        ...res.value,
+        name: res.value.name ?? '',
+      }
+      savedNames.set(normalized.id, normalized.name)
+      const activeDraft = draftById.get(normalized.id)
+      if (activeDraft !== undefined) {
+        normalized.name = activeDraft
+      }
+      nextMembers.push(normalized)
     }
 
     nextMembers.sort(
@@ -333,20 +336,14 @@ watch(
 onMounted(() => {
   void fetchMembers(true)
   eventBus.addEventListener('networkMemberChanged', handleMemberChanged)
-  pollTimer = window.setInterval(() => {
-    if (document.visibilityState === 'visible') {
-      void fetchMembers(false)
-    }
-  }, 5000)
+  eventBus.addEventListener('networkRefresh', handleMemberChanged)
 })
 
 onBeforeUnmount(() => {
   memberRequest.value = undefined
   lastSeenRequest = undefined
   eventBus.removeEventListener('networkMemberChanged', handleMemberChanged)
-  if (pollTimer !== undefined) {
-    clearInterval(pollTimer)
-  }
+  eventBus.removeEventListener('networkRefresh', handleMemberChanged)
 })
 </script>
 
@@ -388,16 +385,6 @@ onBeforeUnmount(() => {
       </div>
 
       <div class="flex items-center gap-2">
-        <Button
-          type="button"
-          variant="outline"
-          size="sm"
-          :disabled="isFetching"
-          @click="fetchMembers(true)"
-        >
-          <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': isFetching }" />
-          <span class="hidden sm:inline">{{ t('common.refresh') }}</span>
-        </Button>
         <Button type="button" size="sm" @click="showAddMemberDialog = true">
           <UserPlus class="h-4 w-4" />
           <span>{{ t('network.member.add') }}</span>

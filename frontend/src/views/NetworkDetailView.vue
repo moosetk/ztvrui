@@ -23,6 +23,7 @@ import { setLocale } from '@/i18n'
 import { useAuthStore } from '@/stores/auth'
 import { useNetworkDetailStore } from '@/stores/NetworkDetail'
 import { copyToClipboard } from '@/utils/copyToClipboard'
+import { eventBus } from '@/utils/eventBus'
 import { showSnackBar } from '@/utils/showSnackBar'
 import logoIcon from '@/assets/icon.png'
 
@@ -61,6 +62,7 @@ const handleReturn = () => {
 const handleRefresh = () => {
   if (networkId.value) {
     void networkDetailStore.refreshNetworkData(networkId.value)
+    eventBus.dispatchEvent(new Event('networkRefresh'))
   }
 }
 
