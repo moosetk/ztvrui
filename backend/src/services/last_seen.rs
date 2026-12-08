@@ -1,6 +1,7 @@
 use std::collections::HashMap;
 use std::fs::OpenOptions;
 use std::io::Write;
+use std::net::IpAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -26,22 +27,34 @@ const FILE_VERSION: u32 = 1;
 struct LastSeenFile {
     version: u32,
     nodes: HashMap<String, u64>,
+    // Optional so cache files written before physical IPs were tracked still load.
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    physical_ips: HashMap<String, String>,
 }
 
 #[derive(Default)]
 struct Inner {
     nodes: HashMap<String, u64>,
+    physical_ips: HashMap<String, String>,
     self_address: Option<String>,
     dirty: bool,
     last_poll_ms: u64,
     last_persist_ms: u64,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MemberLastSeen {
     pub last_seen: Option<u64>,
     pub online: bool,
+    pub physical_ip: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct PeerObservation {
+    id: String,
+    last_receive: u64,
+    physical_ip: Option<String>,
 }
 
 #[derive(Clone)]
@@ -77,7 +90,15 @@ fn json_u64(value: &Value) -> Option<u64> {
         .or_else(|| value.as_f64().filter(|f| *f > 0.0).map(|f| f as u64))
 }
 
-fn extract_peer_last_receive(peers: &Value, now: u64) -> Vec<(String, u64)> {
+/// The IP part of a ZeroTier path address such as `203.0.113.7/9993` or `2001:db8::1/9993`.
+fn physical_ip_from_path_address(address: &str) -> Option<IpAddr> {
+    let ip = address.rsplit_once('/').map_or(address, |(ip, _port)| ip);
+    ip.parse().ok()
+}
+
+/// The physical IP comes from the preferred path, falling back to the path heard
+/// from most recently.
+fn extract_peer_observations(peers: &Value, now: u64) -> Vec<PeerObservation> {
     let Some(peers) = peers.as_array() else {
         return Vec::new();
     };
@@ -85,54 +106,91 @@ fn extract_peer_last_receive(peers: &Value, now: u64) -> Vec<(String, u64)> {
     peers
         .iter()
         .filter_map(|peer| {
-            let address = peer.get("address")?.as_str()?.to_ascii_lowercase();
-            if !is_node_id(&address) {
+            let id = peer.get("address")?.as_str()?.to_ascii_lowercase();
+            if !is_node_id(&id) {
                 return None;
             }
-            let latest = peer
+            let paths: Vec<(u64, bool, Option<IpAddr>)> = peer
                 .get("paths")?
                 .as_array()?
                 .iter()
-                .filter_map(|path| path.get("lastReceive").and_then(json_u64))
-                .filter(|ts| *ts > 0 && *ts <= now.saturating_add(MAX_FUTURE_SKEW_MS))
-                .max()?;
-            Some((address, latest))
+                .filter_map(|path| {
+                    let ts = path.get("lastReceive").and_then(json_u64)?;
+                    if ts == 0 || ts > now.saturating_add(MAX_FUTURE_SKEW_MS) {
+                        return None;
+                    }
+                    let preferred = path.get("preferred").and_then(Value::as_bool) == Some(true);
+                    let ip = path
+                        .get("address")
+                        .and_then(Value::as_str)
+                        .and_then(physical_ip_from_path_address);
+                    Some((ts, preferred, ip))
+                })
+                .collect();
+
+            let last_receive = paths.iter().map(|(ts, _, _)| *ts).max()?;
+            let physical_ip = paths
+                .iter()
+                .filter(|(_, _, ip)| ip.is_some())
+                .max_by_key(|(ts, preferred, _)| (*preferred, *ts))
+                .and_then(|(_, _, ip)| *ip)
+                .map(|ip| ip.to_string());
+            Some(PeerObservation {
+                id,
+                last_receive,
+                physical_ip,
+            })
         })
         .collect()
 }
 
-fn merge_observations(nodes: &mut HashMap<String, u64>, observations: Vec<(String, u64)>) -> bool {
+fn merge_observations(inner: &mut Inner, observations: Vec<PeerObservation>) -> bool {
     let mut changed = false;
-    for (id, ts) in observations {
-        let entry = nodes.entry(id).or_insert(0);
-        if ts > *entry {
-            *entry = ts;
+    for observation in observations {
+        let entry = inner.nodes.entry(observation.id.clone()).or_insert(0);
+        if observation.last_receive > *entry {
+            *entry = observation.last_receive;
             changed = true;
+        }
+        if let Some(ip) = observation.physical_ip {
+            if inner.physical_ips.get(&observation.id) != Some(&ip) {
+                inner.physical_ips.insert(observation.id, ip);
+                changed = true;
+            }
         }
     }
     changed
 }
 
-fn load_file(path: &Path) -> HashMap<String, u64> {
+fn load_file(path: &Path) -> Inner {
     let content = match std::fs::read_to_string(path) {
         Ok(content) => content,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return HashMap::new(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Inner::default(),
         Err(e) => {
             tracing::warn!("Failed to read {}: {}", path.display(), e);
-            return HashMap::new();
+            return Inner::default();
         }
     };
 
     match serde_json::from_str::<LastSeenFile>(&content) {
-        Ok(file) => file
-            .nodes
-            .into_iter()
-            .filter(|(id, ts)| is_node_id(id) && *ts > 0)
-            .map(|(id, ts)| (id.to_ascii_lowercase(), ts))
-            .collect(),
+        Ok(file) => Inner {
+            nodes: file
+                .nodes
+                .into_iter()
+                .filter(|(id, ts)| is_node_id(id) && *ts > 0)
+                .map(|(id, ts)| (id.to_ascii_lowercase(), ts))
+                .collect(),
+            physical_ips: file
+                .physical_ips
+                .into_iter()
+                .filter(|(id, ip)| is_node_id(id) && ip.parse::<IpAddr>().is_ok())
+                .map(|(id, ip)| (id.to_ascii_lowercase(), ip))
+                .collect(),
+            ..Inner::default()
+        },
         Err(e) => {
             tracing::warn!("Ignoring malformed {}: {}", path.display(), e);
-            HashMap::new()
+            Inner::default()
         }
     }
 }
@@ -167,20 +225,17 @@ fn write_file_atomically(path: &Path, content: &str) -> Result<()> {
 
 impl LastSeenService {
     pub fn new(zerotier: ZeroTierService, path: PathBuf) -> Self {
-        let nodes = load_file(&path);
+        let inner = load_file(&path);
         tracing::info!(
             "Last seen cache: {} ({} nodes)",
             path.display(),
-            nodes.len()
+            inner.nodes.len()
         );
 
         Self {
             zerotier,
             path: Arc::new(path),
-            inner: Arc::new(RwLock::new(Inner {
-                nodes,
-                ..Inner::default()
-            })),
+            inner: Arc::new(RwLock::new(inner)),
             poll_lock: Arc::new(Mutex::new(())),
             persist_lock: Arc::new(Mutex::new(())),
         }
@@ -239,7 +294,7 @@ impl LastSeenService {
             tokio::join!(self_address_request, self.zerotier.get_json("/peer"));
         let now = now_ms();
         let observations = match peers {
-            Ok(peers) => Some(extract_peer_last_receive(&peers, now)),
+            Ok(peers) => Some(extract_peer_observations(&peers, now)),
             Err(e) => {
                 tracing::debug!("Last seen: failed to query /peer: {}", e);
                 None
@@ -252,7 +307,7 @@ impl LastSeenService {
             inner.self_address = self_address;
         }
         if let Some(observations) = observations {
-            if merge_observations(&mut inner.nodes, observations) {
+            if merge_observations(&mut inner, observations) {
                 inner.dirty = true;
             }
         }
@@ -273,6 +328,7 @@ impl LastSeenService {
             LastSeenFile {
                 version: FILE_VERSION,
                 nodes: inner.nodes.clone(),
+                physical_ips: inner.physical_ips.clone(),
             }
         };
 
@@ -300,6 +356,7 @@ impl LastSeenService {
                     MemberLastSeen {
                         last_seen: Some(now),
                         online: true,
+                        physical_ip: None,
                     }
                 } else {
                     let last_seen = inner.nodes.get(&id).copied();
@@ -307,6 +364,7 @@ impl LastSeenService {
                         last_seen,
                         online: last_seen
                             .is_some_and(|ts| now.saturating_sub(ts) <= ONLINE_THRESHOLD_MS),
+                        physical_ip: inner.physical_ips.get(&id).cloned(),
                     }
                 };
                 (id, info)
@@ -341,17 +399,50 @@ mod tests {
         ))
     }
 
+    fn observation(id: &str, last_receive: u64, physical_ip: Option<&str>) -> PeerObservation {
+        PeerObservation {
+            id: id.to_string(),
+            last_receive,
+            physical_ip: physical_ip.map(str::to_string),
+        }
+    }
+
     #[test]
-    fn extracts_latest_last_receive_per_peer() {
+    fn parses_physical_ip_from_path_address() {
+        assert_eq!(
+            physical_ip_from_path_address("203.0.113.7/9993"),
+            Some("203.0.113.7".parse().unwrap())
+        );
+        assert_eq!(
+            physical_ip_from_path_address("2001:db8::1/9993"),
+            Some("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(
+            physical_ip_from_path_address("2001:db8::1"),
+            Some("2001:db8::1".parse().unwrap())
+        );
+        assert_eq!(physical_ip_from_path_address("garbage/9993"), None);
+    }
+
+    #[test]
+    fn extracts_latest_last_receive_and_physical_ip_per_peer() {
         let now = 1_765_000_000_000;
         let peers = json!([
             {
                 "address": "ABCDEF0123",
                 "paths": [
-                    { "lastReceive": now - 5_000, "active": true },
-                    { "lastReceive": now - 1_000, "active": false }
+                    { "lastReceive": now - 5_000, "preferred": true, "address": "203.0.113.7/9993" },
+                    { "lastReceive": now - 1_000, "preferred": false, "address": "198.51.100.2/41234" }
                 ]
             },
+            {
+                "address": "5555555555",
+                "paths": [
+                    { "lastReceive": now - 9_000, "address": "192.0.2.1/9993" },
+                    { "lastReceive": now - 2_000, "address": "2001:db8::5/9993" }
+                ]
+            },
+            { "address": "6666666666", "paths": [{ "lastReceive": now - 1 }] },
             { "address": "1111111111", "paths": [] },
             { "address": "2222222222" },
             { "address": "not-a-node", "paths": [{ "lastReceive": now }] },
@@ -360,28 +451,39 @@ mod tests {
         ]);
 
         assert_eq!(
-            extract_peer_last_receive(&peers, now),
-            vec![("abcdef0123".to_string(), now - 1_000)]
+            extract_peer_observations(&peers, now),
+            vec![
+                observation("abcdef0123", now - 1_000, Some("203.0.113.7")),
+                observation("5555555555", now - 2_000, Some("2001:db8::5")),
+                observation("6666666666", now - 1, None),
+            ]
         );
-        assert!(extract_peer_last_receive(&json!({"error": "x"}), now).is_empty());
+        assert!(extract_peer_observations(&json!({"error": "x"}), now).is_empty());
     }
 
     #[test]
-    fn merge_keeps_newest_timestamp() {
-        let mut nodes = HashMap::from([("abcdef0123".to_string(), 200)]);
+    fn merge_keeps_newest_timestamp_and_last_known_ip() {
+        let mut inner = Inner::default();
+        inner.nodes.insert("abcdef0123".to_string(), 200);
+        inner
+            .physical_ips
+            .insert("abcdef0123".to_string(), "192.0.2.1".to_string());
+
         assert!(!merge_observations(
-            &mut nodes,
-            vec![("abcdef0123".to_string(), 100)]
+            &mut inner,
+            vec![observation("abcdef0123", 100, None)]
         ));
         assert!(merge_observations(
-            &mut nodes,
+            &mut inner,
             vec![
-                ("abcdef0123".to_string(), 300),
-                ("1234567890".to_string(), 50)
+                observation("abcdef0123", 300, Some("192.0.2.9")),
+                observation("1234567890", 50, None)
             ]
         ));
-        assert_eq!(nodes["abcdef0123"], 300);
-        assert_eq!(nodes["1234567890"], 50);
+        assert_eq!(inner.nodes["abcdef0123"], 300);
+        assert_eq!(inner.nodes["1234567890"], 50);
+        assert_eq!(inner.physical_ips["abcdef0123"], "192.0.2.9");
+        assert!(!inner.physical_ips.contains_key("1234567890"));
     }
 
     #[test]
@@ -404,10 +506,10 @@ mod tests {
         {
             let mut inner = service.inner.write().await;
             merge_observations(
-                &mut inner.nodes,
+                &mut inner,
                 vec![
-                    ("abcdef0123".to_string(), now - 1_000),
-                    ("1234567890".to_string(), now - ONLINE_THRESHOLD_MS - 1),
+                    observation("abcdef0123", now - 1_000, Some("203.0.113.7")),
+                    observation("1234567890", now - ONLINE_THRESHOLD_MS - 1, None),
                 ],
             );
             inner.dirty = true;
@@ -425,21 +527,24 @@ mod tests {
             result["abcdef0123"],
             MemberLastSeen {
                 last_seen: Some(now - 1_000),
-                online: true
+                online: true,
+                physical_ip: Some("203.0.113.7".to_string()),
             }
         );
         assert_eq!(
             result["1234567890"],
             MemberLastSeen {
                 last_seen: Some(now - ONLINE_THRESHOLD_MS - 1),
-                online: false
+                online: false,
+                physical_ip: None,
             }
         );
         assert_eq!(
             result["ffffffffff"],
             MemberLastSeen {
                 last_seen: None,
-                online: false
+                online: false,
+                physical_ip: None,
             }
         );
 
@@ -458,15 +563,26 @@ mod tests {
             MemberLastSeen {
                 last_seen: Some(now),
                 online: true,
+                physical_ip: None,
             }
         );
+    }
+
+    #[test]
+    fn loads_cache_file_without_physical_ips() {
+        let path = temp_path("v1");
+        std::fs::write(&path, r#"{"version":1,"nodes":{"abcdef0123":1000}}"#).unwrap();
+        let inner = load_file(&path);
+        assert_eq!(inner.nodes["abcdef0123"], 1000);
+        assert!(inner.physical_ips.is_empty());
+        let _ = std::fs::remove_file(path);
     }
 
     #[test]
     fn malformed_cache_file_is_ignored() {
         let path = temp_path("malformed");
         std::fs::write(&path, "{not json").unwrap();
-        assert!(load_file(&path).is_empty());
+        assert!(load_file(&path).nodes.is_empty());
         let _ = std::fs::remove_file(path);
     }
 }

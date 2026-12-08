@@ -52,6 +52,7 @@ interface LastSeenView {
   label: string
   title: string
   datetime?: string
+  physicalIp?: string
 }
 
 const route = useRoute()
@@ -83,7 +84,8 @@ const filteredMembers = computed(() => {
     return (
       (member.name || '').toLowerCase().includes(keyword) ||
       member.id.toLowerCase().includes(keyword) ||
-      (member.ipAssignments ?? []).some((ip) => ip.toLowerCase().includes(keyword))
+      (member.ipAssignments ?? []).some((ip) => ip.toLowerCase().includes(keyword)) ||
+      (lastSeen.value?.members[member.id.toLowerCase()]?.physicalIp ?? '').includes(keyword)
     )
   })
 })
@@ -101,6 +103,7 @@ const lastSeenViews = computed(() => {
         state: 'never',
         label: t('network.member.never'),
         title: t('network.member.neverHint'),
+        physicalIp: info?.physicalIp ?? undefined,
       }
     } else {
       views[member.id] = {
@@ -110,6 +113,7 @@ const lastSeenViews = computed(() => {
           : formatRelativeTime(info.lastSeen, snapshot.now, locale.value),
         title: formatAbsoluteTime(info.lastSeen),
         datetime: new Date(info.lastSeen).toISOString(),
+        physicalIp: info.physicalIp ?? undefined,
       }
     }
   }
@@ -410,6 +414,7 @@ onBeforeUnmount(() => {
             <TableHead class="w-[200px]">{{ t('network.member.name') }}</TableHead>
             <TableHead>{{ t('network.member.id') }}</TableHead>
             <TableHead>{{ t('network.ip') }}</TableHead>
+            <TableHead>{{ t('network.member.physicalIp') }}</TableHead>
             <TableHead scope="col" class="group/sort px-0" :aria-sort="lastSeenAriaSort">
               <button
                 type="button"
@@ -440,17 +445,17 @@ onBeforeUnmount(() => {
         </TableHeader>
         <TableBody>
           <TableRow v-if="loading">
-            <TableCell :colspan="8" class="h-24 text-center text-muted-foreground">
+            <TableCell :colspan="9" class="h-24 text-center text-muted-foreground">
               {{ t('common.loading') }}
             </TableCell>
           </TableRow>
           <TableRow v-else-if="members.length === 0">
-            <TableCell :colspan="8" class="h-24 text-center text-muted-foreground">
+            <TableCell :colspan="9" class="h-24 text-center text-muted-foreground">
               {{ t('network.member.noMembers') }}
             </TableCell>
           </TableRow>
           <TableRow v-else-if="filteredMembers.length === 0">
-            <TableCell :colspan="8" class="h-24 text-center text-muted-foreground">
+            <TableCell :colspan="9" class="h-24 text-center text-muted-foreground">
               {{ t('common.noData') }}
             </TableCell>
           </TableRow>
@@ -499,6 +504,27 @@ onBeforeUnmount(() => {
                   -
                 </span>
               </div>
+            </TableCell>
+
+            <TableCell class="whitespace-nowrap">
+              <Button
+                v-if="lastSeenViews[member.id]?.physicalIp"
+                type="button"
+                variant="ghost"
+                size="sm"
+                class="font-mono text-xs"
+                :class="{ 'text-muted-foreground': lastSeenViews[member.id]?.state !== 'online' }"
+                :title="
+                  lastSeenViews[member.id]?.state === 'online'
+                    ? undefined
+                    : t('network.member.physicalIpLastKnown')
+                "
+                @click="copyToClipboard(lastSeenViews[member.id]?.physicalIp ?? '')"
+              >
+                <span>{{ lastSeenViews[member.id]?.physicalIp }}</span>
+                <Copy class="h-3 w-3" aria-hidden="true" />
+              </Button>
+              <span v-else class="text-sm text-muted-foreground">-</span>
             </TableCell>
 
             <TableCell class="whitespace-nowrap text-sm">

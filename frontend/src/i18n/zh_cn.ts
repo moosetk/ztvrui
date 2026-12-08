@@ -120,6 +120,8 @@ const zh_cn = {
       modifyIP: '修改成员 IP',
       name: '名称',
       never: '从未',
+      physicalIp: '物理 IP',
+      physicalIpLastKnown: '最后已知地址，成员当前离线',
       neverHint: '尚无通信记录。请确认控制器宿主机已加入此网络。',
       noMembers: '暂无成员',
       online: '在线',
