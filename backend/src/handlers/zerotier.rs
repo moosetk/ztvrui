@@ -7,7 +7,7 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
-use crate::error::{AppError, Result};
+use crate::error::Result;
 use crate::services::network_deletion::{network_deletion_target, verify_network_deletion};
 use crate::state::AppState;
 
@@ -45,17 +45,10 @@ pub async fn forward_to_zerotier(
         )
         .await?;
 
-    let status = zt_response.status();
-    let content_type = zt_response.headers().get(header::CONTENT_TYPE).cloned();
-    let response_body = zt_response
-        .bytes()
-        .await
-        .map_err(|e| AppError::ZeroTierError(format!("Failed to read response: {}", e)))?;
-
-    let mut response = Response::new(Body::from(response_body));
-    *response.status_mut() =
-        StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    if let Some(ct) = content_type {
+    let mut response = Response::new(Body::from(zt_response.body));
+    *response.status_mut() = StatusCode::from_u16(zt_response.status.as_u16())
+        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+    if let Some(ct) = zt_response.content_type {
         response.headers_mut().insert(header::CONTENT_TYPE, ct);
     }
 
