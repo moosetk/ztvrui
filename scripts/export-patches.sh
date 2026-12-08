@@ -15,6 +15,9 @@
 # even after upstream has been merged into the fork. Any remaining difference
 # (e.g. a conflict resolved inside a merge commit) is captured as a final
 # "reconcile" patch. The result is verified with scripts/apply-patches.sh.
+#
+# patches/SINCE (optional) names a commit; only fork commits after it are
+# exported. Set it to the merge commit when upstream absorbs earlier fork work.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -29,7 +32,7 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --base) BASE_REF="${2:?--base needs a ref}"; shift 2 ;;
     --fetch) FETCH=1; shift ;;
-    -h | --help) sed -n '2,19p' "$0"; exit 0 ;;
+    -h | --help) sed -n '2,22p' "$0"; exit 0 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -57,9 +60,18 @@ if ! git merge-base --is-ancestor "$BASE" HEAD; then
   exit 1
 fi
 
+RANGE="$BASE..HEAD"
+if [ -f "$PATCH_DIR/SINCE" ]; then
+  SINCE="$(grep -v '^#' "$PATCH_DIR/SINCE" | head -n 1)"
+  SINCE="$(git rev-parse --verify "$SINCE^{commit}")"
+  RANGE="$BASE..HEAD ^$SINCE"
+  echo "Since:   $SINCE ($(git log -1 --format=%s "$SINCE"))"
+fi
+
 COMMITS=()
+# shellcheck disable=SC2086 # RANGE holds one or two rev arguments
 while IFS= read -r c; do COMMITS+=("$c"); done \
-  < <(git rev-list --reverse --topo-order --no-merges "$BASE..HEAD" -- "${PATHS[@]}")
+  < <(git rev-list --reverse --topo-order --no-merges $RANGE -- "${PATHS[@]}")
 echo "Base:    $BASE ($(git log -1 --format=%s "$BASE"))"
 echo "Commits: ${#COMMITS[@]}"
 if [ ${#COMMITS[@]} -eq 0 ]; then
