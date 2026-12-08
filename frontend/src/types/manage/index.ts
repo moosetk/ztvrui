@@ -32,6 +32,7 @@ export interface RefreshResponse {
 export interface MemberLastSeen {
   lastSeen: number | null
   online: boolean
+  physicalIp: string | null
 }
 
 export interface NetworkLastSeenResponse {

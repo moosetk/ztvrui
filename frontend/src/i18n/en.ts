@@ -120,6 +120,8 @@ const en = {
       modifyIP: 'Modify Member IP',
       name: 'Name',
       never: 'Never',
+      physicalIp: 'Physical IP',
+      physicalIpLastKnown: 'Last known address; the member is offline',
       neverHint:
         'No contact recorded yet. Make sure the controller host has joined this network.',
       noMembers: 'No members yet',

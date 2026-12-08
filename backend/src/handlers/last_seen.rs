@@ -12,8 +12,9 @@ fn is_network_id(id: &str) -> bool {
     id.len() == 16 && id.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
-/// Last seen time and online state for every member of a controller network.
-/// Members never heard from (or when ZeroTier is unreachable) get `lastSeen: null`.
+/// Last seen time, online state and last known physical IP for every member of a
+/// controller network. Members never heard from (or when ZeroTier is unreachable)
+/// get `lastSeen: null`.
 pub async fn get_network_last_seen(
     State(app_state): State<AppState>,
     Path(network_id): Path<String>,
@@ -46,7 +47,11 @@ pub async fn get_network_last_seen(
         .map(|(id, info)| {
             (
                 id,
-                json!({ "lastSeen": info.last_seen, "online": info.online }),
+                json!({
+                    "lastSeen": info.last_seen,
+                    "online": info.online,
+                    "physicalIp": info.physical_ip,
+                }),
             )
         })
         .collect();
