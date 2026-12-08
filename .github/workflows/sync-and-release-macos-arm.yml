@@ -28,6 +28,8 @@ concurrency:
 env:
   UPSTREAM_REPO: TnZzZHlp/ztvrui
   CONFLICT_LABEL: upstream-sync-conflict
+  # The checkout has an `upstream` remote, which gh would otherwise pick as the default repo.
+  GH_REPO: ${{ github.repository }}
 
 defaults:
   run:
