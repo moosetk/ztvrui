@@ -1,10 +1,10 @@
 # ZTVRUI macOS（Apple Silicon）部署指南
 
-本仓库是 [TnZzZHlp/ztvrui](https://github.com/TnZzZHlp/ztvrui) 的 Fork，在上游基础上增加了：
+本仓库是 [TnZzZHlp/ztvrui](https://github.com/TnZzZHlp/ztvrui) 的 Fork。上游自 v0.3.7 起已内置 Last Seen（最后在线）和 authtoken 自动发现，本 Fork 在此基础上增加了：
 
 - **macOS ARM 原生构建**：`aarch64-apple-darwin` 单二进制，前端已内嵌，无需数据库；
-- **Last Seen（最后在线）与物理 IP**：网络成员页显示每个节点的在线状态 / 最后在线时间和物理 IP，仿 ZeroTier Central；
-- **自动发现 authtoken**：`zerotier.auth_token` 可留空，自动读取 macOS 默认的 `authtoken.secret`；
+- **物理 IP**：网络成员页显示每个节点的物理 IP（离线时显示最后已知地址），仿 ZeroTier Central；
+- **无障碍改进**：最后在线时间可用键盘聚焦查看精确时间，排序按钮符合可排序表格的无障碍规范；
 - **每日自动同步上游并发布 macOS ARM Release**（见[第 6 节](#6-上游同步与补丁维护)）。
 
 > 下文命令均可直接复制到「终端」执行。约定的目录布局：
@@ -432,6 +432,8 @@ git push
 | `scripts/build-macos-arm.sh [--src DIR] [--package]` | 本机 / CI 一键编译 macOS ARM 二进制并打包 |
 
 > 只有 `backend/` 与 `frontend/` 的改动会进入补丁；`scripts/`、`patches/`、`.github/`、本文档等属于 Fork 自有文件。新增功能时请保持「一个功能一个 commit」，导出的补丁会一一对应。
+>
+> 如果上游吸收了 Fork 的某些改动（例如 v0.3.7 收入了 Last Seen），合并上游时让 `backend/`、`frontend/` 采用上游版本，把仍需要的 Fork 改动在合并后重新提交，并把合并提交的完整 SHA 写入 `patches/SINCE`。导出脚本只会重放该提交之后的 Fork 提交。
 
 ---
 
@@ -439,6 +441,7 @@ git push
 
 - **页面提示 502 / ZeroTier API error**：`zerotier.auth_token` 错误或 ZeroTier 未运行，按 3.3 用 `curl` 验证。
 - **启动报错 `no readable authtoken.secret was found`**：`auth_token` 留空但运行用户读不到 token 文件，改用方式 A 或复制用户副本（3.1）。
+- **忘记管理员密码**：`sudo /usr/local/bin/ztvrui -c /usr/local/etc/ztvrui/config.json reset-password`，按提示输入两次新密码，然后重启服务（4.4）。
 - **端口被占用**：`lsof -nP -iTCP:7000 -sTCP:LISTEN` 查看占用进程，或修改 `listen`。
 - **Last Seen 全部显示「从未」**：确认宿主机已加入并授权该网络（第 5 节），稍等 30 秒后刷新。
 - **launchd 服务不断重启**：查看日志（4.4），常见原因是配置文件路径或权限错误。
