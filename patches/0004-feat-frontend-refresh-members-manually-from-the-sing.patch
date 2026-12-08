@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: moosetk <moosetk@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:26:27 +0800
+Subject: [PATCH 4/4] feat(frontend): refresh members manually from the single
+ header button
+
+Drop the 5-second auto refresh and the members toolbar refresh button; the header refresh now reloads members too. Keep a member's previous data when its detail request fails.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ .../NetworkDetail/NetworkMembers.vue          | 51 +++++++------------
+ frontend/src/views/NetworkDetailView.vue      |  2 +
+ 2 files changed, 21 insertions(+), 32 deletions(-)
+
+diff --git a/frontend/src/components/NetworkDetail/NetworkMembers.vue b/frontend/src/components/NetworkDetail/NetworkMembers.vue
+index ad18544332092de596d31e58f3d1ba40ff5df59e..b380bf1431194a910c748f19bd806864ee11cd35 100644
+--- a/frontend/src/components/NetworkDetail/NetworkMembers.vue
++++ b/frontend/src/components/NetworkDetail/NetworkMembers.vue
+@@ -7,7 +7,6 @@ import {
+   ArrowUp,
+   ArrowUpDown,
+   Copy,
+-  RefreshCw,
+   Search,
+   Settings2,
+   Trash2,
+@@ -65,7 +64,6 @@ const loading = ref(false)
+ const memberRequest = shallowRef<symbol>()
+ const isFetching = computed(() => memberRequest.value !== undefined)
+ let lastSeenRequest: symbol | undefined
+-let pollTimer: number | undefined
+ 
+ const searchKeyword = ref('')
+ const statusFilter = ref<StatusFilter>('all')
+@@ -280,20 +278,25 @@ const fetchMembers = async (showErrors = false) => {
+       }
+     }
+ 
++    const previousById = new Map(members.value.map((m) => [m.id, m]))
+     const nextMembers: ControllerNetworkMemberInfo[] = []
+-    for (const res of results) {
+-      if (res.status === 'fulfilled' && res.value) {
+-        const normalized: ControllerNetworkMemberInfo = {
+-          ...res.value,
+-          name: res.value.name ?? '',
+-        }
+-        savedNames.set(normalized.id, normalized.name)
+-        const activeDraft = draftById.get(normalized.id)
+-        if (activeDraft !== undefined) {
+-          normalized.name = activeDraft
+-        }
+-        nextMembers.push(normalized)
++    for (const [index, res] of results.entries()) {
++      if (res.status !== 'fulfilled' || !res.value) {
++        // Keep showing a member whose detail request failed instead of dropping it.
++        const previous = previousById.get(ids[index]!)
++        if (previous) nextMembers.push(previous)
++        continue
+       }
++      const normalized: ControllerNetworkMemberInfo = {
++        ...res.value,
++        name: res.value.name ?? '',
++      }
++      savedNames.set(normalized.id, normalized.name)
++      const activeDraft = draftById.get(normalized.id)
++      if (activeDraft !== undefined) {
++        normalized.name = activeDraft
++      }
++      nextMembers.push(normalized)
+     }
+ 
+     nextMembers.sort(
+@@ -333,20 +336,14 @@ watch(
+ onMounted(() => {
+   void fetchMembers(true)
+   eventBus.addEventListener('networkMemberChanged', handleMemberChanged)
+-  pollTimer = window.setInterval(() => {
+-    if (document.visibilityState === 'visible') {
+-      void fetchMembers(false)
+-    }
+-  }, 5000)
++  eventBus.addEventListener('networkRefresh', handleMemberChanged)
+ })
+ 
+ onBeforeUnmount(() => {
+   memberRequest.value = undefined
+   lastSeenRequest = undefined
+   eventBus.removeEventListener('networkMemberChanged', handleMemberChanged)
+-  if (pollTimer !== undefined) {
+-    clearInterval(pollTimer)
+-  }
++  eventBus.removeEventListener('networkRefresh', handleMemberChanged)
+ })
+ </script>
+ 
+@@ -388,16 +385,6 @@ onBeforeUnmount(() => {
+       </div>
+ 
+       <div class="flex items-center gap-2">
+-        <Button
+-          type="button"
+-          variant="outline"
+-          size="sm"
+-          :disabled="isFetching"
+-          @click="fetchMembers(true)"
+-        >
+-          <RefreshCw class="h-4 w-4" :class="{ 'animate-spin': isFetching }" />
+-          <span class="hidden sm:inline">{{ t('common.refresh') }}</span>
+-        </Button>
+         <Button type="button" size="sm" @click="showAddMemberDialog = true">
+           <UserPlus class="h-4 w-4" />
+           <span>{{ t('network.member.add') }}</span>
+diff --git a/frontend/src/views/NetworkDetailView.vue b/frontend/src/views/NetworkDetailView.vue
+index f5170ed6b694781e0eb1a3d9a5b9437e8aa0cb4d..ae513ce453b946460da429c8f16acbefa98b36f2 100644
+--- a/frontend/src/views/NetworkDetailView.vue
++++ b/frontend/src/views/NetworkDetailView.vue
+@@ -23,6 +23,7 @@ import { setLocale } from '@/i18n'
+ import { useAuthStore } from '@/stores/auth'
+ import { useNetworkDetailStore } from '@/stores/NetworkDetail'
+ import { copyToClipboard } from '@/utils/copyToClipboard'
++import { eventBus } from '@/utils/eventBus'
+ import { showSnackBar } from '@/utils/showSnackBar'
+ import logoIcon from '@/assets/icon.png'
+ 
+@@ -61,6 +62,7 @@ const handleReturn = () => {
+ const handleRefresh = () => {
+   if (networkId.value) {
+     void networkDetailStore.refreshNetworkData(networkId.value)
++    eventBus.dispatchEvent(new Event('networkRefresh'))
+   }
+ }
+ 

@@ -1,0 +1,197 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: moosetk <moosetk@users.noreply.github.com>
+Date: Tue, 8 Dec 2026 20:26:27 +0800
+Subject: [PATCH 3/4] fix(backend): cap concurrent ZeroTier requests and retry
+ refused connects
+
+ZeroTier's local API resets new connections when about 8 are opened at once. The members page fetches every member in parallel, so random members failed with 502 and vanished from the list. Allow 4 requests at a time, hold the slot until the body is read, and retry connect failures, which never reached ZeroTier.
+
+Co-authored-by: Cursor <cursoragent@cursor.com>
+---
+ backend/src/handlers/zerotier.rs | 17 ++----
+ backend/src/services/zerotier.rs | 95 ++++++++++++++++++++++++--------
+ 2 files changed, 76 insertions(+), 36 deletions(-)
+
+diff --git a/backend/src/handlers/zerotier.rs b/backend/src/handlers/zerotier.rs
+index 0c9e2a8d444d68cdbb1c9e7ee5aa8bfdce27d58e..82176d25bec698ee16aa559a3f645b6aa1746e74 100644
+--- a/backend/src/handlers/zerotier.rs
++++ b/backend/src/handlers/zerotier.rs
+@@ -7,7 +7,7 @@ use axum::{
+     response::{IntoResponse, Response},
+ };
+ 
+-use crate::error::{AppError, Result};
++use crate::error::Result;
+ use crate::services::network_deletion::{network_deletion_target, verify_network_deletion};
+ use crate::state::AppState;
+ 
+@@ -45,17 +45,10 @@ pub async fn forward_to_zerotier(
+         )
+         .await?;
+ 
+-    let status = zt_response.status();
+-    let content_type = zt_response.headers().get(header::CONTENT_TYPE).cloned();
+-    let response_body = zt_response
+-        .bytes()
+-        .await
+-        .map_err(|e| AppError::ZeroTierError(format!("Failed to read response: {}", e)))?;
+-
+-    let mut response = Response::new(Body::from(response_body));
+-    *response.status_mut() =
+-        StatusCode::from_u16(status.as_u16()).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
+-    if let Some(ct) = content_type {
++    let mut response = Response::new(Body::from(zt_response.body));
++    *response.status_mut() = StatusCode::from_u16(zt_response.status.as_u16())
++        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
++    if let Some(ct) = zt_response.content_type {
+         response.headers_mut().insert(header::CONTENT_TYPE, ct);
+     }
+ 
+diff --git a/backend/src/services/zerotier.rs b/backend/src/services/zerotier.rs
+index 6893b33bd39816e4e0a313c12565dcf95245c8d1..abdb01d11130387a236af20fab404e48ec7fb341 100644
+--- a/backend/src/services/zerotier.rs
++++ b/backend/src/services/zerotier.rs
+@@ -2,14 +2,36 @@ use crate::error::{AppError, Result};
+ use crate::models::ZeroTierConfig;
+ use axum::body::Bytes;
+ use axum::http::HeaderValue;
+-use reqwest::{Client, Method, Response};
++use reqwest::header::CONTENT_TYPE;
++use reqwest::{Client, Method, StatusCode};
+ use std::sync::Arc;
+ use std::time::Duration;
++use tokio::sync::Semaphore;
++
++/// ZeroTier's local API resets new connections once roughly 8 are opened at once.
++const MAX_CONCURRENT_REQUESTS: usize = 4;
++const CONNECT_RETRY_DELAYS: [Duration; 3] = [
++    Duration::from_millis(50),
++    Duration::from_millis(150),
++    Duration::from_millis(400),
++];
+ 
+ #[derive(Clone)]
+ pub struct ZeroTierService {
+     client: Client,
+     config: Arc<ZeroTierConfig>,
++    limiter: Arc<Semaphore>,
++}
++
++pub struct ZeroTierResponse {
++    pub status: StatusCode,
++    pub content_type: Option<HeaderValue>,
++    pub body: Bytes,
++}
++
++fn forward_error(method: &Method, endpoint: &str, error: &reqwest::Error) -> AppError {
++    tracing::warn!("ZeroTier {} {} failed: {:#}", method, endpoint, error);
++    AppError::ZeroTierError(format!("Failed to forward request: {}", error))
+ }
+ 
+ pub fn validate_zerotier_endpoint(endpoint: &str) -> Result<()> {
+@@ -53,6 +75,7 @@ impl ZeroTierService {
+         Self {
+             client,
+             config: Arc::new(config),
++            limiter: Arc::new(Semaphore::new(MAX_CONCURRENT_REQUESTS)),
+         }
+     }
+ 
+@@ -63,7 +86,7 @@ impl ZeroTierService {
+         method: Method,
+         content_type: Option<&HeaderValue>,
+         body: Bytes,
+-    ) -> Result<Response> {
++    ) -> Result<ZeroTierResponse> {
+         validate_zerotier_endpoint(endpoint)?;
+ 
+         let base = self.config.address.trim_end_matches('/');
+@@ -79,42 +102,66 @@ impl ZeroTierService {
+             _ => format!("{}{}", base, endpoint),
+         };
+ 
+-        let mut request = self
+-            .client
+-            .request(method, &url)
+-            .header("X-ZT1-AUTH", &self.config.auth_token);
+-
+-        if !body.is_empty() {
+-            let ct = content_type
++        let content_type = (!body.is_empty()).then(|| {
++            content_type
+                 .and_then(|v| v.to_str().ok())
+-                .unwrap_or("application/json");
+-            request = request.header("Content-Type", ct);
+-        }
++                .unwrap_or("application/json")
++                .to_string()
++        });
++
++        // Held until the body is read, so it bounds open connections, not just sends.
++        let _permit = self
++            .limiter
++            .acquire()
++            .await
++            .map_err(|e| AppError::ZeroTierError(e.to_string()))?;
++
++        let mut retry_delays = CONNECT_RETRY_DELAYS.iter();
++        let response = loop {
++            let mut request = self
++                .client
++                .request(method.clone(), &url)
++                .header("X-ZT1-AUTH", &self.config.auth_token)
++                .body(body.clone());
++            if let Some(ct) = &content_type {
++                request = request.header("Content-Type", ct);
++            }
+ 
+-        request = request.body(body);
++            match request.send().await {
++                Ok(response) => break response,
++                // A failed connect means the request never reached ZeroTier, so it is safe to resend.
++                Err(e) if e.is_connect() => match retry_delays.next() {
++                    Some(delay) => tokio::time::sleep(*delay).await,
++                    None => return Err(forward_error(&method, endpoint, &e)),
++                },
++                Err(e) => return Err(forward_error(&method, endpoint, &e)),
++            }
++        };
+ 
+-        request
+-            .send()
++        let status = response.status();
++        let content_type = response.headers().get(CONTENT_TYPE).cloned();
++        let body = response
++            .bytes()
+             .await
+-            .map_err(|e| AppError::ZeroTierError(format!("Failed to forward request: {}", e)))
++            .map_err(|e| forward_error(&method, endpoint, &e))?;
++        Ok(ZeroTierResponse {
++            status,
++            content_type,
++            body,
++        })
+     }
+ 
+     pub async fn get_json(&self, endpoint: &str) -> Result<serde_json::Value> {
+         let response = self
+             .forward_request(endpoint, None, Method::GET, None, Bytes::new())
+             .await?;
+-        let status = response.status();
+-        if !status.is_success() {
++        if !response.status.is_success() {
+             return Err(AppError::ZeroTierError(format!(
+                 "GET {} returned {}",
+-                endpoint, status
++                endpoint, response.status
+             )));
+         }
+-        let body = response
+-            .bytes()
+-            .await
+-            .map_err(|e| AppError::ZeroTierError(format!("Failed to read response: {}", e)))?;
+-        serde_json::from_slice(&body)
++        serde_json::from_slice(&response.body)
+             .map_err(|e| AppError::ZeroTierError(format!("Invalid JSON from {}: {}", endpoint, e)))
+     }
+ }
